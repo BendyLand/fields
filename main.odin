@@ -3,6 +3,7 @@ package main
 import "core:fmt"
 import "core:os"
 import "core:strings"
+import "core:sys/posix"
 
 CLI_Options :: struct {
 	keys:      [dynamic]string,
@@ -53,14 +54,24 @@ parse_keys_list :: proc(spec: string, out: ^[dynamic]string) {
 }
 
 print_usage :: proc() {
-	fmt.println("Usage: fields [-k key1,key2,...]")
+	fmt.println("fields - convert arbitrary plaintext CLI/log output into structured JSON")
 	fmt.println("")
-	fmt.println("Convert homogeneous plaintext CLI/log output from stdin into structured JSON.")
+	fmt.println("Usage:")
+	fmt.println("  <command> | fields [-k key1,key2,...]")
+	fmt.println("")
+	fmt.println("Reads a homogeneous slice of plaintext from stdin, infers its structural shape")
+	fmt.println("(indented stanzas, delimiters/prefix skeletons, 2D aligned columns, or key=value")
+	fmt.println("templates), casts scalar types, and emits JSON to stdout.")
 	fmt.println("")
 	fmt.println("Options:")
-	fmt.println("  -k, --keys <list>  Comma-separated field names (partial prefixes keep remaining keys;")
-	fmt.println("                     use '_' to omit unwanted columns)")
+	fmt.println("  -k, --keys <list>  Comma-separated field names (partial prefixes keep remaining")
+	fmt.println("                     keys as cN; use '_' to omit unwanted columns)")
 	fmt.println("  -h, --help         Show this help message")
+	fmt.println("")
+	fmt.println("Examples:")
+	fmt.println("  free -h | fields")
+	fmt.println("  ip addr | fields")
+	fmt.println("  ls -la | sed '1d' | fields -k _,_,_,_,size,_,_,_,name")
 }
 
 // Core 4-stage pipeline:
@@ -138,6 +149,10 @@ read_all_stdin :: proc() -> (string, bool) {
 	return strings.to_string(buf), true
 }
 
+stdin_is_tty :: proc() -> bool {
+	return bool(posix.isatty(posix.STDIN_FILENO))
+}
+
 main :: proc() {
 	opts := parse_cli_args(os.args)
 	if len(opts.err_msg) > 0 {
@@ -149,10 +164,20 @@ main :: proc() {
 		return
 	}
 
+	no_args := len(os.args) <= 1
+	if no_args && stdin_is_tty() {
+		print_usage()
+		return
+	}
+
 	input, ok := read_all_stdin()
 	if !ok {
 		fmt.eprintln("error: failed to read stdin")
 		os.exit(1)
+	}
+	if no_args && len(strings.trim_space(input)) == 0 {
+		print_usage()
+		return
 	}
 
 	out := normalize_text_to_json(input, opts.keys[:], true)

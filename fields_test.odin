@@ -493,4 +493,76 @@ DP-3 connected 1920x1080+3280+0 (normal left inverted right x axis y axis) 530mm
 	testing.expect_value(t, f64(m1["c1"].(json.Float)), f64(119.92))
 }
 
+@(test)
+test_lsblk_utf8_box_drawing_and_wrapped_mountpoints :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	defer free_all(context.temp_allocator)
+
+	input := `NAME        MAJ:MIN RM   SIZE RO TYPE MOUNTPOINTS
+sda           8:0    0   3.6T  0 disk 
+├─sda1        8:1    0   128M  0 part 
+└─sda2        8:2    0   3.6T  0 part /mnt/hdd1
+zram0       251:0    0    16G  0 disk [SWAP]
+nvme0n1     259:0    0 476.9G  0 disk 
+├─nvme0n1p1 259:1    0  1022M  0 part /boot/efi
+├─nvme0n1p2 259:2    0     4G  0 part /recovery
+├─nvme0n1p3 259:3    0  60.2G  0 part /
+└─nvme0n1p5 259:4    0 403.1G  0 part /var/lib/flatpak
+                                      /nix
+                                      /home
+`
+	out := normalize_text_to_json(input)
+	parsed := assert_valid_json(t, out)
+
+	arr := parsed.(json.Array)
+	testing.expect_value(t, len(arr), 11)
+	if len(arr) == 11 {
+		r0 := arr[0].(json.Object)
+		testing.expect_value(t, r0["NAME"].(json.String), "sda")
+		testing.expect_value(t, r0["MAJ:MIN"].(json.String), "8:0")
+		testing.expect_value(t, i64(r0["RM"].(json.Integer)), i64(0))
+		testing.expect_value(t, r0["SIZE"].(json.String), "3.6T")
+		_, is_null_mp := r0["MOUNTPOINTS"].(json.Null)
+		testing.expect(t, is_null_mp, "expected sda MOUNTPOINTS to be null")
+
+		r2 := arr[2].(json.Object)
+		testing.expect_value(t, r2["NAME"].(json.String), "└─sda2")
+		testing.expect_value(t, r2["MAJ:MIN"].(json.String), "8:2")
+		testing.expect_value(t, r2["TYPE"].(json.String), "part")
+		testing.expect_value(t, r2["MOUNTPOINTS"].(json.String), "/mnt/hdd1")
+
+		r8 := arr[8].(json.Object)
+		testing.expect_value(t, r8["NAME"].(json.String), "└─nvme0n1p5")
+		testing.expect_value(t, r8["MOUNTPOINTS"].(json.String), "/var/lib/flatpak")
+
+		r9 := arr[9].(json.Object)
+		_, is_null_name := r9["NAME"].(json.Null)
+		testing.expect(t, is_null_name, "expected continuation row NAME to be null")
+		testing.expect_value(t, r9["MOUNTPOINTS"].(json.String), "/nix")
+	}
+}
+
+@(test)
+test_grep_rn_odin_double_colon_procs :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	defer free_all(context.temp_allocator)
+
+	input := `delimiter.odin:8:try_parse_delimiter :: proc(inp: ^Sanitized_Input) -> (Json_Value, bool) {
+delimiter.odin:47:try_pipe_table :: proc(lines: []Line) -> (Json_Value, bool) {
+json.odin:40:obj_get :: proc(obj: ^Json_Object, key: string) -> (^Json_Value, bool) {
+`
+	out := normalize_text_to_json(input, []string{"file", "line", "text"})
+	parsed := assert_valid_json(t, out)
+
+	arr := parsed.(json.Array)
+	testing.expect_value(t, len(arr), 3)
+	if len(arr) == 3 {
+		r2 := arr[2].(json.Object)
+		testing.expect_value(t, r2["file"].(json.String), "json.odin")
+		testing.expect_value(t, i64(r2["line"].(json.Integer)), i64(40))
+		testing.expect_value(t, r2["text"].(json.String), "obj_get :: proc(obj: ^Json_Object, key: string) -> (^Json_Value, bool) {")
+	}
+}
+
+
 

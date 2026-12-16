@@ -29,8 +29,8 @@ try_parse_grid :: proc(inp: ^Sanitized_Input) -> (Json_Value, bool) {
 	nrows := len(lines)
 	max_w := 0
 	for ln in lines {
-		if len(ln.grid) > max_w {
-			max_w = len(ln.grid)
+		if len(ln.runes) > max_w {
+			max_w = len(ln.runes)
 		}
 	}
 	if max_w < 3 {
@@ -68,7 +68,7 @@ try_parse_grid :: proc(inp: ^Sanitized_Input) -> (Json_Value, bool) {
 	last_nonspace := make([]int, nrows)
 
 	for r := 0; r < nrows; r += 1 {
-		g := lines[r].grid
+		g := lines[r].runes
 		fn := -1
 		ln_end := -1
 		for x := 0; x < len(g); x += 1 {
@@ -83,8 +83,8 @@ try_parse_grid :: proc(inp: ^Sanitized_Input) -> (Json_Value, bool) {
 		last_nonspace[r] = ln_end
 
 		for x := 0; x < max_w; x += 1 {
-			ch: byte = x < len(g) ? g[x] : ' '
-			prev: byte = x > 0 && (x - 1) < len(g) ? g[x - 1] : ' '
+			ch: rune = x < len(g) ? g[x] : ' '
+			prev: rune = x > 0 && (x - 1) < len(g) ? g[x - 1] : ' '
 
 			if ch == ' ' {
 				is_space_all[x] += 1
@@ -148,7 +148,7 @@ try_parse_grid :: proc(inp: ^Sanitized_Input) -> (Json_Value, bool) {
 			}
 			if last_nonspace[r] > x {
 				rows_with_right += 1
-				g := lines[r].grid
+				g := lines[r].runes
 				if x < len(g) && g[x] == ' ' {
 					rows_with_inline_space += 1
 				}
@@ -306,7 +306,7 @@ try_parse_grid :: proc(inp: ^Sanitized_Input) -> (Json_Value, bool) {
 	rows := make([dynamic][dynamic]string)
 
 	for r := 0; r < nrows; r += 1 {
-		g := lines[r].grid
+		g := lines[r].runes
 		cuts := make([dynamic]int, len(valid_spans))
 		prev_cut := 0
 		cum_shift := 0
@@ -324,12 +324,12 @@ try_parse_grid :: proc(inp: ^Sanitized_Input) -> (Json_Value, bool) {
 			c := cuts[idx]
 			s_idx := clamp_idx(col_start, len(g))
 			e_idx := clamp_idx(c, len(g))
-			cell := e_idx > s_idx ? strings.trim_space(g[s_idx:e_idx]) : ""
+			cell := e_idx > s_idx ? runes_to_trimmed_string(g[s_idx:e_idx]) : ""
 			append(&row, cell)
 			col_start = c
 		}
 		last_s := clamp_idx(col_start, len(g))
-		last_cell := last_s < len(g) ? strings.trim_space(g[last_s:]) : ""
+		last_cell := last_s < len(g) ? runes_to_trimmed_string(g[last_s:]) : ""
 		append(&row, last_cell)
 		append(&rows, row)
 	}
@@ -377,8 +377,8 @@ row0_looks_like_right_aligned_data :: proc(lines: []Line) -> bool {
 	if is_strict_int(w0) || is_strict_float(w0) || is_number_with_unit(w0) {
 		return true
 	}
-	e0 := first_token_end_col(lines[0].grid)
-	e1 := first_token_end_col(lines[1].grid)
+	e0 := first_token_end_col(lines[0].runes)
+	e1 := first_token_end_col(lines[1].runes)
 	if e0 > 0 && e0 == e1 {
 		return true
 	}
@@ -422,26 +422,26 @@ is_outlier_induced_phantom_gutter :: proc(
 	prev_sp := prev_spans[len(prev_spans) - 1]
 	non_empty_between := 0
 	for r := 0; r < nrows; r += 1 {
-		g := lines[r].grid
+		g := lines[r].runes
 		// Resolve where `prev_sp` actually cuts row `r`
 		prev_prev := len(prev_spans) >= 2 ? prev_spans[len(prev_spans) - 2].cut : 0
 		c_prev, sh := resolve_row_cut(g, prev_sp, prev_prev, cand.start, 0)
 		c_curr, _ := resolve_row_cut(g, cand, c_prev, len(g), sh)
 		s_i := clamp_idx(c_prev, len(g))
 		e_i := clamp_idx(c_curr, len(g))
-		if e_i > s_i && len(strings.trim_space(g[s_i:e_i])) > 0 {
+		if e_i > s_i && len(runes_to_trimmed_string(g[s_i:e_i])) > 0 {
 			non_empty_between += 1
 		}
 	}
 	// If <= 15% of rows (e.g. 0 rows, or 1 outlier row out of >= 6 rows) have ANY non-space characters between `prev_sp` and `cand`,
 	// AND row 0 (potential header) is ALSO empty in that gap, then `cand` is just the trailing half of `prev_sp`'s padding!
-	g0 := lines[0].grid
+	g0 := lines[0].runes
 	p0_prev := len(prev_spans) >= 2 ? prev_spans[len(prev_spans) - 2].cut : 0
 	c0_prev, sh0 := resolve_row_cut(g0, prev_sp, p0_prev, cand.start, 0)
 	c0_curr, _ := resolve_row_cut(g0, cand, c0_prev, len(g0), sh0)
 	row0_empty := true
 	if clamp_idx(c0_curr, len(g0)) > clamp_idx(c0_prev, len(g0)) {
-		row0_empty = len(strings.trim_space(g0[clamp_idx(c0_prev, len(g0)):clamp_idx(c0_curr, len(g0))])) == 0
+		row0_empty = len(runes_to_trimmed_string(g0[clamp_idx(c0_prev, len(g0)):clamp_idx(c0_curr, len(g0))])) == 0
 	}
 
 	if row0_empty && non_empty_between * 100 <= nrows * 18 {
@@ -464,7 +464,7 @@ is_outlier_induced_phantom_gutter :: proc(
 // - Row 2 (`"/boot/efi"`) ended at column 47, OR if all mountpoints are `"/"` and `"/home"` (len 5, ends at 43), column 45 is `' '` in 100% of rows!
 // Without this check, `"Mounted on"` would get split into two columns `"Mounted"` (with `"/"`) and `"on"` (with `null` on every body row)!
 row0_bridges_single_space :: proc(lines: []Line, x: int) -> bool {
-	g0 := lines[0].grid
+	g0 := lines[0].runes
 	if x <= 0 || x + 1 >= len(g0) {
 		return false
 	}
@@ -474,7 +474,7 @@ row0_bridges_single_space :: proc(lines: []Line, x: int) -> bool {
 		body_has_two_tokens := 0
 		body_after_only := 0
 		for r := 1; r < len(lines); r += 1 {
-			gr := lines[r].grid
+			gr := lines[r].runes
 			has_before_in_cell := x - 1 < len(gr) && gr[x - 1] != ' '
 			has_after := false
 			for k := x + 1; k < len(gr); k += 1 {
@@ -507,7 +507,7 @@ ensure_shifted_header_first_cut :: proc(lines: []Line, hdr_start: int, spans: ^[
 	// Find max end of first token in rows 1..N
 	max_col0_end := 0
 	for r := 1; r < len(lines); r += 1 {
-		e := first_token_end_col(lines[r].grid)
+		e := first_token_end_col(lines[r].runes)
 		if e > max_col0_end && e <= hdr_start + 2 {
 			max_col0_end = e
 		}
@@ -522,11 +522,11 @@ ensure_shifted_header_first_cut :: proc(lines: []Line, hdr_start: int, spans: ^[
 	}
 }
 
-// Resolves the exact cut column for a single row `g` given nominal gutter `sp` and any cumulative horizontal shift `shift`
+// Resolves the exact cut column for a single row `g` (in visual runes) given nominal gutter `sp` and any cumulative horizontal shift `shift`
 // carried over from an earlier wide cell on the same outlier row:
 // - When `shift > 0`, shifts the target gutter window right by `shift` IF the unshifted cut would slice an empty cell (`c <= prev_cut + 1`)
 //   or pierce non-space characters. Once a wide gutter absorbs the shift (`sp.end > shifted_start` with space inside `[sp.start..sp.end)`), `shift` decays back to 0!
-resolve_row_cut :: proc(g: string, sp: Gutter_Span, prev_cut: int, next_limit: int, shift: int) -> (int, int) {
+resolve_row_cut :: proc(g: []rune, sp: Gutter_Span, prev_cut: int, next_limit: int, shift: int) -> (int, int) {
 	eff_start := sp.start + shift
 	eff_end := sp.end + shift
 	eff_cut := sp.cut + shift
@@ -648,13 +648,13 @@ looks_like_unaligned_prose :: proc(lines: []Line, spans: []Gutter_Span) -> bool 
 	ncols := len(spans) + 1
 
 	for ln in lines {
-		g := ln.grid
+		g := ln.runes
 		col_start := 0
 		for idx := 0; idx < ncols; idx += 1 {
 			c := idx < len(spans) ? spans[idx].cut : len(g)
 			s_i := clamp_idx(col_start, len(g))
 			e_i := clamp_idx(c, len(g))
-			cell := e_i > s_i ? strings.trim_space(g[s_i:e_i]) : ""
+			cell := e_i > s_i ? runes_to_trimmed_string(g[s_i:e_i]) : ""
 			if len(cell) > 0 {
 				total_cells += 1
 				// Allow the LAST column to have multiple words (e.g. `COMMAND` in `ps`, `Mounted on`, or `file -> target` in `ls -la`)!

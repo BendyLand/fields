@@ -1,10 +1,12 @@
 package main
 
 import "core:strings"
+import "core:unicode/utf8"
 
 Line :: struct {
 	raw:      string, // ANSI-stripped, CRLF-stripped raw line (tabs preserved for TSV detection)
-	grid:     string, // Tab-expanded version of raw (trailing spaces trimmed) for 2D grid & indent width
+	grid:     string, // Tab-expanded version of raw (trailing spaces trimmed)
+	runes:    []rune, // Visual UTF-8 rune slice of `grid` so multi-byte box-drawing glyphs (`├─`, `└─`) count as 1 column per rune
 	trimmed:  string, // Trimmed content
 	indent:   int,    // Leading visual indent width in spaces
 	is_blank: bool,
@@ -114,16 +116,31 @@ expand_tabs :: proc(s: string, tab_width: int = 8) -> string {
 	return strings.trim_right(strings.to_string(b), " \r")
 }
 
-compute_indent :: proc(expanded: string) -> int {
+compute_indent :: proc(runes: []rune) -> int {
 	count := 0
-	for i := 0; i < len(expanded); i += 1 {
-		if expanded[i] == ' ' {
+	for r in runes {
+		if r == ' ' {
 			count += 1
 		} else {
 			break
 		}
 	}
 	return count
+}
+
+runes_to_trimmed_string :: proc(rs: []rune) -> string {
+	s := 0
+	for s < len(rs) && rs[s] == ' ' {
+		s += 1
+	}
+	e := len(rs)
+	for e > s && rs[e - 1] == ' ' {
+		e -= 1
+	}
+	if s >= e {
+		return ""
+	}
+	return utf8.runes_to_string(rs[s:e])
 }
 
 sanitize_input :: proc(raw_input: string) -> Sanitized_Input {
@@ -144,17 +161,19 @@ sanitize_input :: proc(raw_input: string) -> Sanitized_Input {
 
 			raw_trimmed_right := strings.trim_right(seg, " ")
 			grid := expand_tabs(raw_trimmed_right)
+			runes := utf8.string_to_runes(grid)
 			trimmed := strings.trim_space(seg)
 			is_blank := len(trimmed) == 0
-			indent := is_blank ? 0 : compute_indent(grid)
+			indent := is_blank ? 0 : compute_indent(runes)
 
 			append(
 				&temp_lines,
 				Line{
-					raw = raw_trimmed_right,
-					grid = grid,
-					trimmed = trimmed,
-					indent = indent,
+					raw      = raw_trimmed_right,
+					grid     = grid,
+					runes    = runes,
+					trimmed  = trimmed,
+					indent   = indent,
 					is_blank = is_blank,
 				},
 			)

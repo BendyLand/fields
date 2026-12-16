@@ -185,6 +185,13 @@ try_strict_delimiter :: proc(lines: []Line, delim: byte) -> (Json_Value, bool) {
 		if cnt == 1 && lines_have_multiple_inline_eq(lines) {
 			return nil, false
 		}
+		// 4. Guard against `grep -rn` / compiler output where every matched line happened to have the exact same number of extra colons
+		//    inside the matched code/message text (`file.odin:8:foo :: proc(x: int)` -> 4 colons, with spaces/tabs inside middle segments!).
+		//    When lines start with `<nospace>:<int>:` followed by matched text containing spaces/tabs before subsequent colons,
+		//    let `try_prefix_skeleton` peel off `<file>:<line>:` (or `<file>:<line>:<col>: <level>:`) and keep the code/message intact!
+		if cnt >= 2 && looks_like_file_line_prefix_with_code_colons(lines) {
+			return nil, false
+		}
 	}
 
 	if delim == ',' {
@@ -213,6 +220,33 @@ try_strict_delimiter :: proc(lines: []Line, delim: byte) -> (Json_Value, bool) {
 }
 
 // Detects when `:` is merely inside a timestamp (`15:35` or `12:34:56`) or MAC/IPv6 inside a whitespace-separated table.
+looks_like_file_line_prefix_with_code_colons :: proc(lines: []Line) -> bool {
+	if len(lines) < 2 {
+		return false
+	}
+	spaced_after_line_num := 0
+	for ln in lines {
+		c1 := strings.index_byte(ln.trimmed, ':')
+		if c1 <= 0 || strings.contains_any(ln.trimmed[:c1], " \t") {
+			return false
+		}
+		rest1 := ln.trimmed[c1 + 1:]
+		c2 := strings.index_byte(rest1, ':')
+		if c2 <= 0 || !is_strict_int(rest1[:c2]) {
+			return false
+		}
+		after_line := rest1[c2 + 1:]
+		// Check if there is another colon after whitespace/code (unlike `/etc/passwd` where fields 2 & 3 are integers `0:0:` and GECOS has no `::` / tabs / syntax)
+		if c3 := strings.index_byte(after_line, ':'); c3 >= 0 {
+			seg := after_line[:c3]
+			if strings.contains_any(seg, "\t/(`;") || (len(seg) > 0 && seg[len(seg) - 1] == ' ') {
+				spaced_after_line_num += 1
+			}
+		}
+	}
+	return spaced_after_line_num > 0
+}
+
 looks_like_embedded_colon_in_table :: proc(lines: []Line, colon_cnt: int) -> bool {
 	multi_space_segments := 0
 	time_like_colons := 0
@@ -370,7 +404,12 @@ try_prefix_skeleton :: proc(lines: []Line, delim: byte) -> (Json_Value, bool) {
 	}
 
 	classify_seg :: proc(raw_seg: string) -> Prefix_Class {
-		s := strings.trim_space(raw_seg)
+		// Allow at most 1 single leading space right after `: ` (like `: error:` in `main.c:42:10: error: msg`),
+		// NOT trailing spaces before `::` (like `foo :: proc` in `grep -rn` output) or leading tabs (`\tfoo := bar` indented code)!
+		s := raw_seg
+		if len(s) > 0 && s[0] == ' ' {
+			s = s[1:]
+		}
 		if len(s) == 0 || strings.contains_any(s, " \t") {
 			return .None
 		}

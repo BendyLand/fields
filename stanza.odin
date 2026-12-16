@@ -162,7 +162,7 @@ is_true_indent_hierarchy :: proc(inp: ^Sanitized_Input) -> bool {
 	first_tok_end_counts := make(map[int]int)
 	numeric_first_tok := 0
 	for ln in lines {
-		end_col := first_token_end_col(ln.grid)
+		end_col := first_token_end_col(ln.runes)
 		if end_col > 0 {
 			first_tok_end_counts[end_col] += 1
 		}
@@ -204,8 +204,10 @@ is_true_indent_hierarchy :: proc(inp: ^Sanitized_Input) -> bool {
 	return parent_child_transitions > 0
 }
 
-// Detects when indent variation (`0 -> 16 -> 0`) is actually a 2D table whose first column is blank on some rows
-// (e.g., `df -h` with empty `Filesystem` cells) rather than an indented parent-child tree.
+// Detects when indent variation (`0 -> 16 -> 0` or `0 -> 38` continuation lines) is actually a 2D table
+// whose leading column(s) are blank on some rows (e.g., `df -h` with empty `Filesystem` cells, or `lsblk`
+// where multi-mountpoint rows like `/nix` and `/home` wrap under `MOUNTPOINTS` at column 38!)
+// rather than an indented parent-child tree.
 looks_like_table_with_blank_first_col :: proc(lines: []Line) -> bool {
 	if len(lines) < 3 {
 		return false
@@ -217,62 +219,66 @@ looks_like_table_with_blank_first_col :: proc(lines: []Line) -> bool {
 			deep_indent = ln.indent
 		}
 	}
-	if deep_indent < 10 || deep_indent == 1_000_000 {
-		// Real trees almost always indent by 2, 3, 4, or 8 spaces; a jump from 0 straight to >= 12 spaces
-		// where column `deep_indent - 1` is a space in >= 85% of ALL rows (including indent-0 rows!) means indent-0 rows
-		// had col 0 in `[0 .. deep_indent)` and col 1 starting at `deep_indent`!
-		if deep_indent < 8 || deep_indent == 1_000_000 {
-			return false
-		}
+	// Real trees indent by 2, 3, 4, or 8 spaces; a jump from 0 straight to >= 8..38 spaces where all rows
+	// share vertical rune-column gutters across `[0 .. deep_indent]` is a 2D table with empty leading cells!
+	if deep_indent < 8 || deep_indent == 1_000_000 {
+		return false
 	}
 
-	// Check if indent-0 rows ALSO have a gutter right before `deep_indent` AND share vertical gutters after `deep_indent`!
 	max_w := 0
 	for ln in lines {
-		if len(ln.grid) > max_w {
-			max_w = len(ln.grid)
+		if len(ln.runes) > max_w {
+			max_w = len(ln.runes)
 		}
 	}
 	if deep_indent >= max_w {
 		return false
 	}
 
-	// Check whether there is at least one column `g_before` in `[deep_indent - 4 .. deep_indent]` that is space in >= 85% of rows
-	has_col0_gutter := false
+	// Check whether there is a gutter right before `deep_indent` (`[deep_indent - 4 .. deep_indent]`) in >= 85% of rows
+	has_col_gutter_at_indent := false
 	start_chk := max(1, deep_indent - 4)
 	for x := start_chk; x <= deep_indent && x < max_w; x += 1 {
 		sp := 0
 		for ln in lines {
-			if x >= len(ln.grid) || ln.grid[x] == ' ' {
+			if x >= len(ln.runes) || ln.runes[x] == ' ' {
 				sp += 1
 			}
 		}
 		if sp * 100 >= len(lines) * 85 {
-			has_col0_gutter = true
+			has_col_gutter_at_indent = true
 			break
 		}
 	}
-	if !has_col0_gutter {
+	if !has_col_gutter_at_indent {
 		return false
 	}
 
-	// Count shared vertical gutters AFTER `deep_indent` across ALL rows (both indent-0 and indented rows)
-	shared_gutters_after := 0
+	// Count total shared vertical rune gutters across ALL rows (both before `deep_indent` on indent-0 rows AND after `deep_indent`).
+	// Why both before and after?
+	// - In `df -h` (`deep_indent == 16`, col 1), there is 1 gutter before 16 and 4 gutters after 16 (total 5 >= 3).
+	// - In `lsblk` (`deep_indent == 38`, the LAST column `MOUNTPOINTS`!), `/nix` and `/home` sit in the last column so there are
+	//   0 gutters after 38, and 6 rock-solid vertical gutters BEFORE 38 across all 12 rows!
+	total_shared_gutters := 0
 	in_g := false
-	for x := deep_indent + 1; x < max_w - 1; x += 1 {
+	for x := 1; x < max_w - 1; x += 1 {
 		sp := 0
+		has_before := 0
 		has_after := 0
 		for ln in lines {
-			if x >= len(ln.grid) || ln.grid[x] == ' ' {
+			if x >= len(ln.runes) || ln.runes[x] == ' ' {
 				sp += 1
 			}
-			if len(ln.grid) > x + 1 {
+			if ln.indent < x && len(ln.runes) > 0 {
+				has_before += 1
+			}
+			if len(ln.runes) > x + 1 {
 				has_after += 1
 			}
 		}
-		if has_after * 2 >= len(lines) && sp * 100 >= len(lines) * 85 {
+		if has_before * 2 >= len(lines) && has_after * 2 >= len(lines) && sp * 100 >= len(lines) * 85 {
 			if !in_g {
-				shared_gutters_after += 1
+				total_shared_gutters += 1
 				in_g = true
 			}
 		} else {
@@ -280,18 +286,18 @@ looks_like_table_with_blank_first_col :: proc(lines: []Line) -> bool {
 		}
 	}
 
-	return shared_gutters_after >= 3
+	return total_shared_gutters >= 3
 }
 
-first_token_end_col :: proc(grid: string) -> int {
+first_token_end_col :: proc(runes: []rune) -> int {
 	i := 0
-	for i < len(grid) && grid[i] == ' ' {
+	for i < len(runes) && runes[i] == ' ' {
 		i += 1
 	}
-	if i >= len(grid) {
+	if i >= len(runes) {
 		return -1
 	}
-	for i < len(grid) && grid[i] != ' ' {
+	for i < len(runes) && runes[i] != ' ' {
 		i += 1
 	}
 	return i
