@@ -407,3 +407,90 @@ test_empty_and_blank_input :: proc(t: ^testing.T) {
 	testing.expect(t, is_arr && len(arr) == 0, "expected empty JSON array []")
 }
 
+@(test)
+test_ss_tuln_ipv4_ipv6_colons_and_overhanging_headers :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	defer free_all(context.temp_allocator)
+
+	input := `Netid State  Recv-Q Send-Q Local Address:Port  Peer Address:PortProcess
+udp   UNCONN 0      0      127.0.0.53%lo:53         0.0.0.0:*
+tcp   LISTEN 0      4096         0.0.0.0:22         0.0.0.0:*
+tcp   LISTEN 0      4096            [::]:22            [::]:*
+`
+	out := normalize_text_to_json(input)
+	parsed := assert_valid_json(t, out)
+
+	arr := parsed.(json.Array)
+	testing.expect_value(t, len(arr), 3)
+	r0 := arr[0].(json.Object)
+	testing.expect_value(t, r0["Netid"].(json.String), "udp")
+	testing.expect_value(t, r0["State"].(json.String), "UNCONN")
+	testing.expect_value(t, i64(r0["Recv-Q"].(json.Integer)), i64(0))
+	testing.expect_value(t, r0["Local Address:Port"].(json.String), "127.0.0.53%lo:53")
+	testing.expect_value(t, r0["Peer Address:Port"].(json.String), "0.0.0.0:*")
+
+	r2 := arr[2].(json.Object)
+	testing.expect_value(t, i64(r2["Send-Q"].(json.Integer)), i64(4096))
+	testing.expect_value(t, r2["Local Address:Port"].(json.String), "[::]:22")
+	testing.expect_value(t, r2["Peer Address:Port"].(json.String), "[::]:*")
+}
+
+@(test)
+test_ip_addr_multi_interface_and_multiple_flags :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	defer free_all(context.temp_allocator)
+
+	input := `2: enp4s0: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc fq_codel state UP group default qlen 1000
+    link/ether f0:2f:74:d2:6f:f6 brd ff:ff:ff:ff:ff:ff
+    inet 192.168.1.193/24 brd 192.168.1.255 scope global dynamic noprefixroute enp4s0
+       valid_lft 55637sec preferred_lft 55637sec
+`
+	out := normalize_text_to_json(input)
+	parsed := assert_valid_json(t, out)
+
+	arr := parsed.(json.Array)
+	testing.expect_value(t, len(arr), 1)
+	iface := arr[0].(json.Object)
+	testing.expect_value(t, i64(iface["id"].(json.Integer)), i64(2))
+	testing.expect_value(t, iface["name"].(json.String), "enp4s0")
+	inet := iface["inet"].(json.Object)
+	testing.expect_value(t, inet["value"].(json.String), "192.168.1.193/24")
+	testing.expect_value(t, inet["brd"].(json.String), "192.168.1.255")
+	testing.expect_value(t, inet["scope"].(json.String), "global")
+	flags := inet["flag"].(json.Array)
+	testing.expect_value(t, len(flags), 3)
+	testing.expect_value(t, flags[0].(json.String), "dynamic")
+	testing.expect_value(t, flags[1].(json.String), "noprefixroute")
+	testing.expect_value(t, flags[2].(json.String), "enp4s0")
+}
+
+@(test)
+test_xrandr_mixed_indentation_and_mode_tables :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	defer free_all(context.temp_allocator)
+
+	input := `Screen 0: minimum 16 x 16, current 5200 x 1080, maximum 32767 x 32767
+DP-3 connected 1920x1080+3280+0 (normal left inverted right x axis y axis) 530mm x 300mm
+   1920x1080    119.93*+
+   1440x1080    119.92
+`
+	out := normalize_text_to_json(input)
+	parsed := assert_valid_json(t, out)
+
+	arr := parsed.(json.Array)
+	testing.expect_value(t, len(arr), 2)
+	s0 := arr[0].(json.Object)
+	testing.expect_value(t, s0["name"].(json.String), "Screen 0")
+	testing.expect_value(t, s0["current"].(json.String), "5200 x 1080")
+
+	dp := arr[1].(json.Object)
+	testing.expect_value(t, dp["name"].(json.String), "DP-3")
+	testing.expect_value(t, dp["connected"].(json.String), "1920x1080+3280+0")
+	modes := dp["rows"].(json.Array)
+	testing.expect_value(t, len(modes), 2)
+	m1 := modes[1].(json.Object)
+	testing.expect_value(t, m1["c0"].(json.String), "1440x1080")
+	testing.expect_value(t, f64(m1["c1"].(json.Float)), f64(119.92))
+}
+
+

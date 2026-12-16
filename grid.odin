@@ -165,7 +165,8 @@ try_parse_grid :: proc(inp: ^Sanitized_Input) -> (Json_Value, bool) {
 		}
 
 		// Threshold: >= 85% of all rows are space at x
-		// (For small N: N=2..4 requires N spaces; N=5..6 allows 1 outlier ONLY if strong edge alignment exists; N>=7 uses ceil(0.85*N))
+		// Also handle overhanging header row 0 when `nrows >= 3` (`nrows - 1` body rows are 100% space at `x`, AND body rows have 2+ consecutive spaces there,
+		// while row 0 is a header word overhanging the gutter, like `Netid State  Recv-Q Send-Q Local Address:Port` in `ss -tuln`!).
 		space_cnt := is_space_all[x]
 		passes_density := false
 		if space_cnt == nrows {
@@ -175,6 +176,14 @@ try_parse_grid :: proc(inp: ^Sanitized_Input) -> (Json_Value, bool) {
 		} else if nrows >= 5 && nrows - space_cnt == 1 {
 			// Allow 1 outlier row in 5..6-row slices if the other N-1 rows have a sharp edge right next to x
 			if tok_end_all[x] >= nrows - 2 || (x + 1 < max_w && tok_start_all[x + 1] >= nrows - 2) {
+				passes_density = true
+			}
+		} else if nrows >= 4 && is_space_body[x] == nrows - 1 {
+			// All 3+ body rows are 100% space at x (only row 0 header overhangs x):
+			// Accept if x is part of a >= 2-space body gutter OR all body rows share a sharp edge at x / x+1!
+			body_wide := (x > 0 && is_space_body[x - 1] == nrows - 1) || (x + 1 < max_w && is_space_body[x + 1] == nrows - 1)
+			body_sharp := tok_end_body[x] == nrows - 1 || (x + 1 < max_w && tok_start_body[x + 1] == nrows - 1)
+			if body_wide || body_sharp {
 				passes_density = true
 			}
 		}
@@ -326,6 +335,11 @@ try_parse_grid :: proc(inp: ^Sanitized_Input) -> (Json_Value, bool) {
 	}
 
 	// Post-process columns: drop any completely empty column across 100% of rows
+	// FIRST check if row 0 is a header row that had 2+-space separated header spans matching the active body column count
+	// (e.g. `ss -tuln`, where `Local Address:Port  Peer Address:PortProcess` overhangs the right-aligned body column gutters
+	// and has an extra trailing `"Process"` label over an empty trailing column!).
+	realign_overhanging_header_row(lines[0].grid, rows[:], ncols)
+
 	clean_rows := drop_all_empty_columns(rows[:], ncols)
 	if len(clean_rows) == 0 || len(clean_rows[0]) < 2 {
 		return nil, false
@@ -657,6 +671,85 @@ looks_like_unaligned_prose :: proc(lines: []Line, spans: []Gutter_Span) -> bool 
 		return true
 	}
 	return false
+}
+
+// Fixes overhanging multi-word/shifted headers on right-aligned columns (such as `ss -tuln`):
+// When row 0 sliced by body gutters produces messy double-space cells (`"Local Address:Port  Peer"`),
+// re-slice the affected trailing header span on 2+ spaces (and strip a glued `"Process"` tail when the Process column has 0 body values).
+realign_overhanging_header_row :: proc(hdr_grid: string, rows: [][dynamic]string, ncols: int) {
+	if len(rows) < 2 || ncols < 2 {
+		return
+	}
+	// Check if any cell in `rows[0]` still contains 2+ consecutive spaces (`"  "`) — a dead giveaway that a body gutter
+	// missed the actual 2+-space gap between two header labels and sliced inside the next header label instead!
+	has_internal_double_space := false
+	first_bad_col := -1
+	for col := 0; col < ncols; col += 1 {
+		if strings.contains(rows[0][col], "  ") {
+			has_internal_double_space = true
+			first_bad_col = col
+			break
+		}
+	}
+	if !has_internal_double_space {
+		return
+	}
+
+	// Reconstruct the combined header text from `first_bad_col` through `ncols - 1` and split on 2+ spaces
+	rem_cols := ncols - first_bad_col
+	// Find where `rows[0][first_bad_col]` starts in `hdr_grid`
+	bad_text := rows[0][first_bad_col]
+	start_pos := strings.index(hdr_grid, bad_text)
+	if start_pos < 0 {
+		return
+	}
+	tail_hdr := strings.trim_space(hdr_grid[start_pos:])
+	hdr_parts := split_on_multi_spaces(tail_hdr)
+
+	// Special case in `ss -tuln` (`Peer Address:PortProcess` glued with 0 spaces when Process column is omitted on non-`-p` invocations):
+	// If the last header label ends with `PortProcess`, and `len(hdr_parts) == rem_cols`, strip the trailing `"Process"` suffix!
+	if len(hdr_parts) == rem_cols && len(hdr_parts) > 0 {
+		last_h := hdr_parts[len(hdr_parts) - 1]
+		if strings.has_suffix(last_h, "PortProcess") {
+			hdr_parts[len(hdr_parts) - 1] = last_h[:len(last_h) - len("Process")]
+		}
+		for idx := 0; idx < rem_cols; idx += 1 {
+			rows[0][first_bad_col + idx] = hdr_parts[idx]
+		}
+	} else if len(hdr_parts) == rem_cols + 1 {
+		// Trailing empty header column (e.g. `Peer Address:Port  Process` when `ss -tuln` printed 2 spaces before `Process` and 0 body rows have a Process value)
+		for idx := 0; idx < rem_cols; idx += 1 {
+			rows[0][first_bad_col + idx] = hdr_parts[idx]
+		}
+	}
+}
+
+split_on_multi_spaces :: proc(s: string) -> [dynamic]string {
+	parts := make([dynamic]string)
+	n := len(s)
+	start := 0
+	i := 0
+	for i < n {
+		if s[i] == ' ' && i + 1 < n && s[i + 1] == ' ' {
+			seg := strings.trim_space(s[start:i])
+			if len(seg) > 0 {
+				append(&parts, seg)
+			}
+			for i < n && s[i] == ' ' {
+				i += 1
+			}
+			start = i
+		} else {
+			i += 1
+		}
+	}
+	if start < n {
+		seg := strings.trim_space(s[start:])
+		if len(seg) > 0 {
+			append(&parts, seg)
+		}
+	}
+	return parts
 }
 
 drop_all_empty_columns :: proc(rows: [][dynamic]string, ncols: int) -> [dynamic][dynamic]string {

@@ -14,6 +14,7 @@ Inline_Token_Kind :: enum {
 	Quoted,
 	Angle_List,   // <A,B,C>
 	Bracket_Item, // [foo]
+	Paren_Group,  // (foo bar)
 }
 
 Inline_Token :: struct {
@@ -443,6 +444,21 @@ attach_children :: proc(parent: ^Json_Object, children: []^Stanza_Node, hint_key
 		return
 	}
 
+	// Check if ALL children are uniform leaf rows that do NOT start with a `Key: Value` or child identifier head key
+	// (e.g. `xrandr` mode tables: `1920x1080    119.93*+`, `1440x1080    119.92`), so they parse cleanly via the 2D grid/table parser!
+	if len(children) >= 2 && are_tabular_leaf_children(children, hint_keys) {
+		var_lines := make([dynamic]string)
+		for ch in children {
+			append(&var_lines, ch.line)
+		}
+		child_text := strings.join(var_lines[:], "\n")
+		child_san := sanitize_input(child_text)
+		if tbl, ok := try_parse_grid(&child_san); ok {
+			obj_add_or_coalesce(parent, "rows", tbl)
+			return
+		}
+	}
+
 	for ch in children {
 		attach_single_child(parent, ch, hint_keys)
 	}
@@ -453,6 +469,28 @@ is_bullet_line :: proc(s: string) -> bool {
 		return true
 	}
 	return false
+}
+
+are_tabular_leaf_children :: proc(children: []^Stanza_Node, hint_keys: ^map[string]int) -> bool {
+	for ch in children {
+		if len(ch.children) > 0 {
+			return false
+		}
+		if _, _, ok := split_colon_kv(ch.line); ok {
+			return false
+		}
+		toks := lex_inline_tokens(ch.line)
+		if len(toks) < 2 {
+			return false
+		}
+		if is_pure_property_bag(toks[:], hint_keys) {
+			return false
+		}
+		if toks[0].kind == .Word && is_child_head_key(toks[0].text) {
+			return false
+		}
+	}
+	return true
 }
 
 attach_single_child :: proc(parent: ^Json_Object, ch: ^Stanza_Node, hint_keys: ^map[string]int) {
@@ -586,7 +624,46 @@ parse_inline_content_into_object :: proc(
 	}
 
 	toks := lex_inline_tokens(rem)
-	extract_tokens_into_object(toks[:], obj, hint_keys)
+	toks = coalesce_dimension_triples(toks[:])
+	// On a root stanza header without `:` (like `DP-3 connected 1920x1080+3280+0 ...` or `eth0 Link encap:Ethernet ...`),
+	// if token 0 is a capitalized/device identifier (`DP-3`, `HDMI-A-1`, `eDP-1`) that does NOT start a `key val` pair,
+	// promote token 0 to `"name"` so sibling stanzas share `"name"`!
+	start_idx := 0
+	if is_root_header && !has_key(obj, "name") && len(toks) >= 2 && toks[0].kind == .Word && !strings.contains(toks[0].text, "=") {
+		if !is_lowercase_ident(toks[0].text) {
+			obj_set(obj, "name", cast_scalar(toks[0].text, false))
+			start_idx = 1
+		}
+	}
+	extract_tokens_into_object(toks[start_idx:], obj, hint_keys)
+}
+
+// Joins `<dim1> x <dim2>` triples (e.g. `16 x 16,` -> `16x16`, `530mm x 300mm` -> `530mm x 300mm`) so dimension values stay intact.
+coalesce_dimension_triples :: proc(toks: []Inline_Token) -> [dynamic]Inline_Token {
+	out := make([dynamic]Inline_Token)
+	i := 0
+	for i < len(toks) {
+		if i + 2 < len(toks) &&
+		   toks[i].kind == .Word &&
+		   toks[i + 1].kind == .Word &&
+		   (toks[i + 1].text == "x" || toks[i + 1].text == "X") &&
+		   toks[i + 2].kind == .Word &&
+		   has_leading_digit(toks[i].text) &&
+		   has_leading_digit(toks[i + 2].text) {
+			rhs := strings.trim_right(toks[i + 2].text, ",;")
+			joined := fmt.aprintf("%s x %s", toks[i].text, rhs)
+			append(&out, Inline_Token{kind = .Word, raw = joined, text = joined})
+			i += 3
+			continue
+		}
+		append(&out, toks[i])
+		i += 1
+	}
+	return out
+}
+
+has_leading_digit :: proc(s: string) -> bool {
+	return len(s) > 0 && s[0] >= '0' && s[0] <= '9'
 }
 
 // Matches `<int>: <token>: <rest>` (like `1: lo: <LOOPBACK,UP> mtu 65536`)
@@ -769,6 +846,17 @@ lex_inline_tokens :: proc(s: string) -> [dynamic]Inline_Token {
 				raw := s[i : i + end + 1]
 				inner := strings.trim_space(s[i + 1 : i + end])
 				append(&toks, Inline_Token{kind = .Bracket_Item, raw = raw, text = inner})
+				i += end + 1
+				continue
+			}
+		}
+
+		if ch == '(' {
+			end := strings.index_byte(s[i:], ')')
+			if end >= 1 {
+				raw := s[i : i + end + 1]
+				inner := strings.trim_space(s[i + 1 : i + end])
+				append(&toks, Inline_Token{kind = .Paren_Group, raw = raw, text = inner})
 				i += end + 1
 				continue
 			}
@@ -957,12 +1045,23 @@ extract_tokens_into_object :: proc(
 			continue
 		}
 
-		// 2. Bracketed item `[foo]`
+		// 2. Bracketed item `[foo]` or parenthesized group `(foo bar)`
 		if t.kind == .Bracket_Item {
 			if eq := strings.index_byte(t.text, '='); eq > 0 && is_ident_key_candidate(t.text[:eq]) {
 				obj_add_or_coalesce(obj, t.text[:eq], cast_scalar(t.text[eq + 1:]))
 			} else {
 				obj_add_or_coalesce(obj, "tags", cast_scalar(t.text))
+			}
+			i += 1
+			continue
+		}
+		if t.kind == .Paren_Group {
+			if eq := strings.index_byte(t.text, '='); eq > 0 && is_ident_key_candidate(t.text[:eq]) {
+				obj_add_or_coalesce(obj, t.text[:eq], cast_scalar(t.text[eq + 1:]))
+			} else {
+				key_name := fmt.aprintf("arg%d", pos_idx)
+				obj_set(obj, key_name, cast_scalar(t.text, false))
+				pos_idx += 1
 			}
 			i += 1
 			continue
@@ -1000,15 +1099,15 @@ extract_tokens_into_object :: proc(
 		}
 
 		// 4. Alternating `key value` pair (`mtu 65536`, `qdisc noqueue`, `scope host`, `brd 00:00:...`)
-		if allow_alternating_kv && i + 1 < n && t.kind == .Word && is_ident_key_candidate(t.text) {
+		if allow_alternating_kv && i + 1 < n && t.kind == .Word && is_ident_key_candidate(t.text) && !(in_child_tail && is_standalone_modifier_flag(t.text)) {
 			next_t := toks[i + 1]
-			// Ensure `next_t` isn't itself an explicit `k=v` or `<tags>` token
+			// Ensure `next_t` isn't itself an explicit `k=v`, `<tags>`, or `(...)` group
 			next_is_eq := next_t.kind == .Word && strings.index_byte(next_t.text, '=') > 0
-			if next_t.kind != .Angle_List && !next_is_eq {
+			if next_t.kind != .Angle_List && next_t.kind != .Paren_Group && !next_is_eq {
 				// Pair `(t, next_t)` if:
 				// - `(t, next_t)` is a strong pair (`mtu 65536`, `brd 00:...`, underscore key, hinted key), OR
-				// - remaining tokens form a clean cadence with other anchors (e.g. `qdisc noqueue` sandwiched between `mtu 65536` and `qlen 1000`, or `scope host` followed by 1 trailing flag)
-				if is_strong_kv_pair(t.text, next_t, hint_keys) || can_pair_in_cadence(toks[i:], hint_keys) {
+				// - remaining tokens form a clean cadence with other anchors (e.g. `qdisc noqueue` sandwiched between `mtu 65536` and `qlen 1000`, or `scope host` followed by trailing flags)
+				if is_strong_kv_pair(t.text, next_t, hint_keys) || can_pair_in_cadence(toks[i:], hint_keys, in_child_tail) {
 					obj_add_or_coalesce(obj, t.text, token_to_json_value(next_t))
 					i += 2
 					continue
@@ -1017,9 +1116,10 @@ extract_tokens_into_object :: proc(
 		}
 
 		// 5. Trailing or positional token
-		if in_child_tail && i == n - 1 && len(obj.fields) > 0 {
-			// Single trailing flag/modifier token on a structured child line
-			// (e.g. `inet 127.0.0.1/8 scope host lo` -> `"flag": "lo"`, `inet6 ::1/128 scope host noprefixroute` -> `"flag": "noprefixroute"`)
+		if in_child_tail && len(obj.fields) > 0 && (i == n - 1 || is_standalone_modifier_flag(t.text)) {
+			// Trailing flag/modifier token(s) on a structured child line
+			// (e.g. `inet 127.0.0.1/8 scope host lo` -> `"flag": "lo"`,
+			//  `inet 192.168.1.193/24 brd ... scope global dynamic noprefixroute enp4s0` -> `"flag": ["dynamic", "noprefixroute", "enp4s0"]`)
 			obj_add_or_coalesce(obj, "flag", token_to_json_value(t))
 		} else if n == 1 && len(obj.fields) == 0 {
 			obj_set(obj, "value", token_to_json_value(t))
@@ -1058,16 +1158,22 @@ count_kv_pair_anchors :: proc(toks: []Inline_Token, hint_keys: ^map[string]int) 
 	return anchors
 }
 
-can_pair_in_cadence :: proc(rem: []Inline_Token, hint_keys: ^map[string]int) -> bool {
+can_pair_in_cadence :: proc(rem: []Inline_Token, hint_keys: ^map[string]int, in_child_tail: bool = false) -> bool {
 	if len(rem) < 2 {
 		return false
 	}
-	// Count consecutive non-special tokens ahead
+	if in_child_tail && rem[0].kind == .Word && is_standalone_modifier_flag(rem[0].text) {
+		return false
+	}
+	// Count consecutive non-special, non-standalone-flag tokens ahead
 	run_len := 0
 	future_anchors := 0
 	for idx := 0; idx < len(rem); idx += 1 {
 		rt := rem[idx]
-		if rt.kind == .Angle_List || (rt.kind == .Word && strings.index_byte(rt.text, '=') > 0) {
+		if rt.kind == .Angle_List || rt.kind == .Paren_Group || (rt.kind == .Word && strings.index_byte(rt.text, '=') > 0) {
+			break
+		}
+		if in_child_tail && idx >= 2 && rt.kind == .Word && is_standalone_modifier_flag(rt.text) {
 			break
 		}
 		run_len += 1
@@ -1080,16 +1186,27 @@ can_pair_in_cadence :: proc(rem: []Inline_Token, hint_keys: ^map[string]int) -> 
 			future_anchors += 1
 		}
 	}
-	// If even run of `ident val` pairs has at least one anchor, or odd run where pairs lead up to 1 trailing flag
+	// If even run of `ident val` pairs, allow if at least one anchor or clean 2-token key/val before flags (`scope global`)
 	if run_len % 2 == 0 {
-		return true
+		if run_len == 2 && in_child_tail {
+			return is_lowercase_ident(rem[0].text)
+		}
+		return future_anchors >= 1 || !in_child_tail
 	}
-	// Odd run (like `scope host lo` or `scope global dynamic eth0`? Wait: `scope host lo` has run_len 3: pair `scope host` + trailing `lo`!)
+	// Odd run (like `scope host lo` -> run_len 3: pair `scope host` + trailing `lo`!)
 	if run_len == 3 && rem[0].kind == .Word && is_ident_key_candidate(rem[0].text) {
-		// Pair `rem[0] rem[1]` if `rem[0]` is lowercase identifier and `rem[2]` is trailing flag
 		return is_lowercase_ident(rem[0].text)
 	}
 	return future_anchors >= 1
+}
+
+is_standalone_modifier_flag :: proc(s: string) -> bool {
+	switch s {
+	case "dynamic", "secondary", "noprefixroute", "deprecated", "tentative",
+	     "permanent", "mngtmpaddr", "optimistic", "dadfailed", "temporary", "autojoin":
+		return true
+	}
+	return false
 }
 
 // A `(key, val)` candidate is a strong anchor if:
@@ -1142,6 +1259,10 @@ looks_like_structured_literal :: proc(s: string) -> bool {
 
 is_ident_key_candidate :: proc(s: string) -> bool {
 	if len(s) == 0 || len(s) > 32 {
+		return false
+	}
+	// Reject bare 1-letter dimension/operator connectors like `"x"` in `16 x 16` or `530mm x 300mm`
+	if s == "x" || s == "X" {
 		return false
 	}
 	// Must start with ASCII letter
@@ -1219,7 +1340,7 @@ token_to_json_value :: proc(t: Inline_Token) -> Json_Value {
 		return t.text
 	case .Angle_List:
 		return parse_angle_list(t.text)
-	case .Bracket_Item:
+	case .Bracket_Item, .Paren_Group:
 		return cast_scalar(t.text, false)
 	case .Word:
 		return cast_scalar(t.text, false)
