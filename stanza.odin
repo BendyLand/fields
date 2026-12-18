@@ -5,6 +5,7 @@ import "core:strings"
 
 Stanza_Node :: struct {
 	line:     string,
+	src_line: Line,
 	indent:   int,
 	children: [dynamic]^Stanza_Node,
 }
@@ -23,10 +24,11 @@ Inline_Token :: struct {
 	text: string, // inner content for Quoted / Angle_List / Bracket_Item, or raw for Word
 }
 
-make_stanza_node :: proc(line: string, indent: int) -> ^Stanza_Node {
+make_stanza_node :: proc(src: Line) -> ^Stanza_Node {
 	n := new(Stanza_Node)
-	n.line = line
-	n.indent = indent
+	n.line = src.trimmed
+	n.src_line = src
+	n.indent = src.indent
 	n.children = make([dynamic]^Stanza_Node)
 	return n
 }
@@ -90,7 +92,7 @@ try_parse_stanza :: proc(inp: ^Sanitized_Input) -> (Json_Value, bool) {
 			// unless the next non-blank line is still indented beneath the root.
 			continue
 		}
-		node := make_stanza_node(ln.trimmed, ln.indent)
+		node := make_stanza_node(ln)
 		for len(stack) > 0 && stack[len(stack) - 1].indent >= ln.indent {
 			pop(&stack)
 		}
@@ -212,16 +214,26 @@ looks_like_table_with_blank_first_col :: proc(lines: []Line) -> bool {
 	if len(lines) < 3 {
 		return false
 	}
-	// Find the minimum non-zero indent among "indented" lines
+	min_ind := 1_000_000
+	for ln in lines {
+		if is_bullet_line(ln.trimmed) {
+			return false
+		}
+		if _, _, _, ok := match_numbered_colon_header(ln.trimmed); ok {
+			return false
+		}
+		if ln.indent < min_ind {
+			min_ind = ln.indent
+		}
+	}
+	// Find the minimum indent strictly deeper than `min_ind`
 	deep_indent := 1_000_000
 	for ln in lines {
-		if ln.indent > 0 && ln.indent < deep_indent {
+		if ln.indent > min_ind && ln.indent < deep_indent {
 			deep_indent = ln.indent
 		}
 	}
-	// Real trees indent by 2, 3, 4, or 8 spaces; a jump from 0 straight to >= 8..38 spaces where all rows
-	// share vertical rune-column gutters across `[0 .. deep_indent]` is a 2D table with empty leading cells!
-	if deep_indent < 8 || deep_indent == 1_000_000 {
+	if deep_indent == 1_000_000 || deep_indent - min_ind < 2 {
 		return false
 	}
 
@@ -235,33 +247,57 @@ looks_like_table_with_blank_first_col :: proc(lines: []Line) -> bool {
 		return false
 	}
 
-	// Check whether there is a gutter right before `deep_indent` (`[deep_indent - 4 .. deep_indent]`) in >= 85% of rows
+	// Check that shallow rows do not pierce `deep_indent` mid-token:
+	// - When `deep_indent - min_ind < 8` (e.g. CLI flag tables where `-i, --ignore-case` starts at 2 and `    --no-recursive` starts at 6),
+	//   require `deep_indent - 1` itself to be whitespace on >= 85% of shallow rows and >= 85% of all rows.
+	// - When `deep_indent - min_ind >= 8` (e.g. `df -h` col 1 at 16 or `lsblk` continuation at 38), check `[deep_indent - 4 .. deep_indent]`.
 	has_col_gutter_at_indent := false
-	start_chk := max(1, deep_indent - 4)
-	for x := start_chk; x <= deep_indent && x < max_w; x += 1 {
-		sp := 0
+	if deep_indent - min_ind < 8 {
+		chk := deep_indent - 1
+		sp_all := 0
+		sp_shallow := 0
+		shallow_cnt := 0
 		for ln in lines {
-			if x >= len(ln.runes) || ln.runes[x] == ' ' {
-				sp += 1
+			is_sp := chk >= len(ln.runes) || ln.runes[chk] == ' '
+			if is_sp {
+				sp_all += 1
+			}
+			if ln.indent == min_ind {
+				shallow_cnt += 1
+				if is_sp {
+					sp_shallow += 1
+				}
 			}
 		}
-		if sp * 100 >= len(lines) * 85 {
+		if sp_all * 100 >= len(lines) * 85 && shallow_cnt > 0 && sp_shallow * 100 >= shallow_cnt * 85 {
 			has_col_gutter_at_indent = true
-			break
+		}
+	} else {
+		start_chk := max(min_ind + 1, deep_indent - 4)
+		for x := start_chk; x <= deep_indent && x < max_w; x += 1 {
+			sp := 0
+			for ln in lines {
+				if x >= len(ln.runes) || ln.runes[x] == ' ' {
+					sp += 1
+				}
+			}
+			if sp * 100 >= len(lines) * 85 {
+				has_col_gutter_at_indent = true
+				break
+			}
 		}
 	}
 	if !has_col_gutter_at_indent {
 		return false
 	}
 
-	// Count total shared vertical rune gutters across ALL rows (both before `deep_indent` on indent-0 rows AND after `deep_indent`).
-	// Why both before and after?
-	// - In `df -h` (`deep_indent == 16`, col 1), there is 1 gutter before 16 and 4 gutters after 16 (total 5 >= 3).
-	// - In `lsblk` (`deep_indent == 38`, the LAST column `MOUNTPOINTS`!), `/nix` and `/home` sit in the last column so there are
-	//   0 gutters after 38, and 6 rock-solid vertical gutters BEFORE 38 across all 12 rows!
+	// Count shared vertical rune gutters across ALL rows (both before `deep_indent` on shallow rows AND after `deep_indent`).
+	// Accept either >= 3 total shared gutters (multi-column tables like `df -h` / `lsblk`) OR >= 1 wide (>= 2-space) shared river
+	// (2-column tables like CLI `--help` flags where `--no-recursive` omits the `-x, ` short-flag prefix or wraps descriptions).
 	total_shared_gutters := 0
-	in_g := false
-	for x := 1; x < max_w - 1; x += 1 {
+	wide_shared_gutters := 0
+	cur_gutter_w := 0
+	for x := min_ind + 1; x < max_w - 1; x += 1 {
 		sp := 0
 		has_before := 0
 		has_after := 0
@@ -276,17 +312,21 @@ looks_like_table_with_blank_first_col :: proc(lines: []Line) -> bool {
 				has_after += 1
 			}
 		}
-		if has_before * 2 >= len(lines) && has_after * 2 >= len(lines) && sp * 100 >= len(lines) * 85 {
-			if !in_g {
+		passes_sp := len(lines) <= 4 ? (sp == len(lines)) : (sp * 100 >= len(lines) * 85)
+		if has_before * 2 >= len(lines) && has_after * 2 >= len(lines) && passes_sp {
+			if cur_gutter_w == 0 {
 				total_shared_gutters += 1
-				in_g = true
+			}
+			cur_gutter_w += 1
+			if cur_gutter_w == 2 {
+				wide_shared_gutters += 1
 			}
 		} else {
-			in_g = false
+			cur_gutter_w = 0
 		}
 	}
 
-	return total_shared_gutters >= 3
+	return total_shared_gutters >= 3 || wide_shared_gutters >= 1
 }
 
 first_token_end_col :: proc(runes: []rune) -> int {
@@ -373,16 +413,31 @@ parse_flat_blank_separated_stanzas :: proc(inp: ^Sanitized_Input) -> (Json_Value
 	return arr, true
 }
 
-// Collects words that appear in >= 2 sibling nodes at even-cadence key slots or before numbers,
-// helping resolve N >= 2 `key value` alternating runs.
+// Collects words that appear in >= 2 sibling structured nodes at even-cadence key slots or before numbers,
+// helping resolve N >= 2 `key value` alternating runs without letting tabular prose pollute hint keys.
 collect_cross_node_keys :: proc(roots: []^Stanza_Node) -> map[string]int {
 	counts := make(map[string]int)
-	walk :: proc(nodes: []^Stanza_Node, counts: ^map[string]int) {
+	walk :: proc(nodes: []^Stanza_Node, counts: ^map[string]int, is_root_level: bool) {
+		if !is_root_level {
+			if len(nodes) >= 2 && are_tabular_leaf_children(nodes, nil) {
+				return
+			}
+			if has_nested_children(nodes) {
+				desc := make([dynamic]Line)
+				collect_descendant_lines(nodes, &desc)
+				if can_flatten_descendants_as_table(desc[:], nil) {
+					return
+				}
+			}
+		}
 		if len(nodes) >= 2 {
-			// Count identifier words appearing across multiple sibling lines
+			// Count identifier words appearing across multiple sibling structured lines
 			for n in nodes {
-				seen_in_line := make(map[string]bool)
 				toks := lex_inline_tokens(n.line)
+				if !line_has_structural_anchor(n.line, toks[:]) {
+					continue
+				}
+				seen_in_line := make(map[string]bool)
 				for t in toks {
 					if t.kind == .Word && is_ident_key_candidate(t.text) {
 						clean := strings.trim_right(t.text, ":=")
@@ -396,17 +451,43 @@ collect_cross_node_keys :: proc(roots: []^Stanza_Node) -> map[string]int {
 		}
 		for n in nodes {
 			if len(n.children) > 0 {
-				walk(n.children[:], counts)
+				walk(n.children[:], counts, false)
 			}
 		}
 	}
-	walk(roots, &counts)
+	walk(roots, &counts, true)
 	return counts
+}
+
+line_has_structural_anchor :: proc(line: string, toks: []Inline_Token) -> bool {
+	if _, _, _, ok := match_numbered_colon_header(line); ok {
+		return true
+	}
+	if has_structured_tokens(toks, nil) || is_pure_property_bag(toks, nil) {
+		return true
+	}
+	if count_kv_pair_anchors(toks, nil) >= 1 {
+		return true
+	}
+	return false
 }
 
 // Converts a top-level stanza root node into a Json_Object.
 node_to_json_root :: proc(node: ^Stanza_Node, hint_keys: ^map[string]int) -> Json_Value {
 	obj := make_json_object()
+	if len(node.children) == 0 {
+		trimmed := strings.trim_space(node.line)
+		_, _, _, is_num_hdr := match_numbered_colon_header(trimmed)
+		_, _, is_colon_kv := split_colon_kv(trimmed)
+		_, _, is_eq_kv := split_single_eq_kv(trimmed)
+		if !is_num_hdr && !is_colon_kv && !is_eq_kv {
+			toks := coalesce_dimension_triples(lex_inline_tokens(trimmed)[:])
+			if !has_structured_tokens(toks[:], hint_keys) && count_kv_pair_anchors(toks[:], hint_keys) == 0 {
+				obj_set(&obj, "value", cast_scalar(trimmed, false))
+				return obj
+			}
+		}
+	}
 	parse_inline_content_into_object(node.line, &obj, hint_keys, true)
 	attach_children(&obj, node.children[:], hint_keys)
 	return obj
@@ -450,15 +531,28 @@ attach_children :: proc(parent: ^Json_Object, children: []^Stanza_Node, hint_key
 		return
 	}
 
-	// Check if ALL children are uniform leaf rows that do NOT start with a `Key: Value` or child identifier head key
-	// (e.g. `xrandr` mode tables: `1920x1080    119.93*+`, `1440x1080    119.92`), so they parse cleanly via the 2D grid/table parser!
-	if len(children) >= 2 && are_tabular_leaf_children(children, hint_keys) {
-		var_lines := make([dynamic]string)
-		for ch in children {
-			append(&var_lines, ch.line)
+	// Check if nested descendants are actually a single 2D aligned sub-table where some rows had blank leading
+	// sub-columns or wrapped continuation cells (e.g. `--no-recursive` indented to the `--long-flag` column under `Search Flags:`).
+	if has_nested_children(children) {
+		desc_lines := make([dynamic]Line)
+		collect_descendant_lines(children, &desc_lines)
+		if can_flatten_descendants_as_table(desc_lines[:], hint_keys) {
+			child_san := make_sanitized_from_lines(desc_lines[:])
+			if tbl, ok := try_parse_grid(&child_san); ok {
+				obj_add_or_coalesce(parent, "rows", tbl)
+				return
+			}
 		}
-		child_text := strings.join(var_lines[:], "\n")
-		child_san := sanitize_input(child_text)
+	}
+
+	// Check if ALL children are uniform tabular leaf rows (e.g. `xrandr` mode tables, CLI `--help` `Usage:` / `Flags:` / `Commands:` tables),
+	// preserving their original `grid` column alignment when passing to `try_parse_grid`!
+	if len(children) >= 2 && are_tabular_leaf_children(children, hint_keys) {
+		child_lines := make([dynamic]Line, 0, len(children))
+		for ch in children {
+			append(&child_lines, ch.src_line)
+		}
+		child_san := make_sanitized_from_lines(child_lines[:])
 		if tbl, ok := try_parse_grid(&child_san); ok {
 			obj_add_or_coalesce(parent, "rows", tbl)
 			return
@@ -471,15 +565,156 @@ attach_children :: proc(parent: ^Json_Object, children: []^Stanza_Node, hint_key
 }
 
 is_bullet_line :: proc(s: string) -> bool {
-	if len(s) >= 2 && (s[0] == '-' || s[0] == '*') && (s[1] == ' ' || s[1] == '\t') {
+	if len(s) >= 3 && (s[0] == '-' || s[0] == '*') && s[1] == ' ' && s[2] != ' ' {
 		return true
 	}
 	return false
 }
 
-are_tabular_leaf_children :: proc(children: []^Stanza_Node, hint_keys: ^map[string]int) -> bool {
+has_nested_children :: proc(children: []^Stanza_Node) -> bool {
 	for ch in children {
 		if len(ch.children) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+collect_descendant_lines :: proc(nodes: []^Stanza_Node, out: ^[dynamic]Line) {
+	for n in nodes {
+		append(out, n.src_line)
+		if len(n.children) > 0 {
+			collect_descendant_lines(n.children[:], out)
+		}
+	}
+}
+
+make_sanitized_from_lines :: proc(lines: []Line) -> Sanitized_Input {
+	res := Sanitized_Input{
+		all_lines       = make([dynamic]Line, 0, len(lines)),
+		non_blank_lines = make([dynamic]Line, 0, len(lines)),
+		min_indent      = 1_000_000,
+		max_indent      = 0,
+	}
+	for ln in lines {
+		append(&res.all_lines, ln)
+		if !ln.is_blank {
+			append(&res.non_blank_lines, ln)
+			if ln.indent < res.min_indent {
+				res.min_indent = ln.indent
+			}
+			if ln.indent > res.max_indent {
+				res.max_indent = ln.indent
+			}
+		}
+	}
+	if len(res.non_blank_lines) == 0 {
+		res.min_indent = 0
+	}
+	res.indent_varies = res.max_indent > res.min_indent
+	return res
+}
+
+can_flatten_descendants_as_table :: proc(lines: []Line, hint_keys: ^map[string]int) -> bool {
+	if len(lines) < 3 {
+		return false
+	}
+	min_ind := 1_000_000
+	for ln in lines {
+		if is_bullet_line(ln.trimmed) {
+			return false
+		}
+		if _, _, ok := split_colon_kv(ln.trimmed); ok {
+			return false
+		}
+		toks := lex_inline_tokens(ln.trimmed)
+		if len(toks) == 0 || is_pure_property_bag(toks[:], hint_keys) {
+			return false
+		}
+		if ln.indent < min_ind {
+			min_ind = ln.indent
+		}
+	}
+	if !looks_like_table_with_blank_first_col(lines) {
+		return false
+	}
+	// Verify every deeper row's `indent` aligns with an actual token-start column of the shallow (`min_ind`) rows
+	// (e.g. `      --no-recursive` aligning at col 6 under `--ignore-case`, or a wrapped description aligning at col 28),
+	// rather than an arbitrary nested sub-tree indent (`  cmd    desc` -> `    -f    flag`).
+	for ln in lines {
+		if ln.indent > min_ind {
+			d := ln.indent
+			aligned_on_shallow := 0
+			for sl in lines {
+				if sl.indent == min_ind && d < len(sl.runes) && sl.runes[d] != ' ' && (d == 0 || sl.runes[d - 1] == ' ') {
+					aligned_on_shallow += 1
+				}
+			}
+			if aligned_on_shallow == 0 {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+lines_share_multispace_river :: proc(lines: []Line) -> bool {
+	if len(lines) < 2 {
+		return false
+	}
+	min_ind := 1_000_000
+	max_w := 0
+	for ln in lines {
+		if ln.indent < min_ind {
+			min_ind = ln.indent
+		}
+		if len(ln.runes) > max_w {
+			max_w = len(ln.runes)
+		}
+	}
+	if max_w <= min_ind + 3 {
+		return false
+	}
+	cur_w := 0
+	for x := min_ind + 1; x < max_w - 1; x += 1 {
+		sp := 0
+		has_before := 0
+		has_after := 0
+		for ln in lines {
+			if x >= len(ln.runes) || ln.runes[x] == ' ' {
+				sp += 1
+			}
+			if ln.indent < x && len(ln.runes) > 0 {
+				has_before += 1
+			}
+			if len(ln.runes) > x + 1 {
+				has_after += 1
+			}
+		}
+		passes_sp := len(lines) <= 4 ? (sp == len(lines)) : (sp * 100 >= len(lines) * 85)
+		if has_before * 2 >= len(lines) && has_after * 2 >= len(lines) && passes_sp {
+			cur_w += 1
+			if cur_w >= 2 {
+				return true
+			}
+		} else {
+			cur_w = 0
+		}
+	}
+	return false
+}
+
+are_tabular_leaf_children :: proc(children: []^Stanza_Node, hint_keys: ^map[string]int) -> bool {
+	has_word_head := false
+	has_three_plus_toks := false
+	head_counts := make(map[string]int)
+	lines := make([dynamic]Line, 0, len(children))
+
+	for ch in children {
+		if len(ch.children) > 0 {
+			return false
+		}
+		if is_bullet_line(ch.line) {
 			return false
 		}
 		if _, _, ok := split_colon_kv(ch.line); ok {
@@ -492,7 +727,28 @@ are_tabular_leaf_children :: proc(children: []^Stanza_Node, hint_keys: ^map[stri
 		if is_pure_property_bag(toks[:], hint_keys) {
 			return false
 		}
+		if len(toks) >= 3 {
+			has_three_plus_toks = true
+		}
 		if toks[0].kind == .Word && is_child_head_key(toks[0].text) {
+			has_word_head = true
+			head_counts[toks[0].text] += 1
+		}
+		append(&lines, ch.src_line)
+	}
+
+	if has_word_head {
+		head_repeats := false
+		for _, cnt in head_counts {
+			if cnt >= 2 {
+				head_repeats = true
+				break
+			}
+		}
+		if !has_three_plus_toks && !head_repeats {
+			return false
+		}
+		if !lines_share_multispace_river(lines[:]) {
 			return false
 		}
 	}
@@ -563,11 +819,18 @@ attach_single_child :: proc(parent: ^Json_Object, ch: ^Stanza_Node, hint_keys: ^
 			return
 		}
 
-		sub := make_json_object()
-		extract_child_rest_into_object(rest_toks, &sub, hint_keys)
-		attach_children(&sub, ch.children[:], hint_keys)
-		obj_add_or_coalesce(parent, head_key, sub)
-		return
+		// Only split a multi-token leaf line into `head_key: {...}` when its tail actually carries structured tokens/literals
+		// (like `link/loopback 00:00:... brd 00:00:...`), rather than unstructured command examples or prose (`free -h | fields`).
+		if len(ch.children) > 0 ||
+		   looks_like_structured_literal(rest_toks[0].text) ||
+		   has_structured_tokens(rest_toks, hint_keys) ||
+		   first_token_starts_kv_pair(rest_toks, hint_keys) {
+			sub := make_json_object()
+			extract_child_rest_into_object(rest_toks, &sub, hint_keys)
+			attach_children(&sub, ch.children[:], hint_keys)
+			obj_add_or_coalesce(parent, head_key, sub)
+			return
+		}
 	}
 
 	// 4. Fallback: parse inline into sub-object or attach as line
@@ -636,12 +899,26 @@ parse_inline_content_into_object :: proc(
 	// promote token 0 to `"name"` so sibling stanzas share `"name"`!
 	start_idx := 0
 	if is_root_header && !has_key(obj, "name") && len(toks) >= 2 && toks[0].kind == .Word && !strings.contains(toks[0].text, "=") {
-		if !is_lowercase_ident(toks[0].text) {
+		if !is_lowercase_ident(toks[0].text) && is_root_entity_name(toks[0].text) {
 			obj_set(obj, "name", cast_scalar(toks[0].text, false))
 			start_idx = 1
 		}
 	}
 	extract_tokens_into_object(toks[start_idx:], obj, hint_keys)
+}
+
+is_root_entity_name :: proc(s: string) -> bool {
+	if len(s) == 0 {
+		return false
+	}
+	c0 := s[0]
+	cn := s[len(s) - 1]
+	is_alnum0 := (c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z') || (c0 >= '0' && c0 <= '9')
+	is_alnumN := (cn >= 'a' && cn <= 'z') || (cn >= 'A' && cn <= 'Z') || (cn >= '0' && cn <= '9')
+	if !is_alnum0 || !is_alnumN {
+		return false
+	}
+	return !strings.contains_any(s, "(),;\"'")
 }
 
 // Joins `<dim1> x <dim2>` triples (e.g. `16 x 16,` -> `16x16`, `530mm x 300mm` -> `530mm x 300mm`) so dimension values stay intact.
@@ -755,6 +1032,9 @@ is_valid_colon_key :: proc(key: string) -> bool {
 	if len(key) == 0 || len(key) > 48 {
 		return false
 	}
+	if strings.contains(key, "  ") {
+		return false
+	}
 	// Reject if it contains `:`, `=`, quotes, or excessive words (> 4 words looks like prose sentence)
 	spaces := 0
 	has_alpha := false
@@ -838,7 +1118,7 @@ lex_inline_tokens :: proc(s: string) -> [dynamic]Inline_Token {
 			if end > 1 {
 				raw := s[i : i + end + 1]
 				inner := s[i + 1 : i + end]
-				if !strings.contains_any(inner, " \t") {
+				if !strings.contains_any(inner, " \t") && is_angle_tag_list_content(inner) {
 					append(&toks, Inline_Token{kind = .Angle_List, raw = raw, text = inner})
 					i += end + 1
 					continue
@@ -1338,6 +1618,26 @@ parse_angle_list :: proc(inner: string) -> Json_Array {
 		}
 	}
 	return arr
+}
+
+// Distinguishes `<LOOPBACK,UP,LOWER_UP>` / `<UP>` flag tag lists from CLI placeholder metavariables like `<num>`, `<str>`, `<path|->`.
+is_angle_tag_list_content :: proc(inner: string) -> bool {
+	if len(inner) == 0 || strings.index_byte(inner, '|') >= 0 {
+		return false
+	}
+	if strings.index_byte(inner, ',') >= 0 {
+		return true
+	}
+	upper_cnt := 0
+	for i := 0; i < len(inner); i += 1 {
+		ch := inner[i]
+		if ch >= 'A' && ch <= 'Z' {
+			upper_cnt += 1
+		} else if !((ch >= '0' && ch <= '9') || ch == '_' || ch == '-') {
+			return false
+		}
+	}
+	return upper_cnt >= 2
 }
 
 token_to_json_value :: proc(t: Inline_Token) -> Json_Value {

@@ -266,13 +266,19 @@ try_parse_grid :: proc(inp: ^Sanitized_Input) -> (Json_Value, bool) {
 			if row0_bridges_single_space(lines, sp.start) {
 				continue
 			}
+			if is_comma_before_single_space(lines, first_nonspace[:], sp.start) {
+				continue
+			}
 			if is_outlier_induced_phantom_gutter(lines, valid_spans[:], sp, nrows) {
 				continue
 			}
 			left_edges := tok_end_all[sp.start]
 			right_edges := sp.start + 1 < max_w ? tok_start_all[sp.start + 1] : 0
 			active_rows := count_rows_spanning(first_nonspace[:], last_nonspace[:], sp.start)
-			if active_rows == 0 {
+			if active_rows < 2 {
+				continue
+			}
+			if is_prose_tail_single_space(lines, valid_spans[:], sp.start, active_rows, nrows) {
 				continue
 			}
 			// At a 1-space gutter, require actual token edges at `sp.start` or `sp.start+1` in >= 60% of active rows.
@@ -497,6 +503,77 @@ row0_bridges_single_space :: proc(lines: []Line, x: int) -> bool {
 		}
 	}
 	return false
+}
+
+// Rejects a single-space gap when it is actually a `, ` list/date separator inside a column
+// (e.g. `-i, --ignore-case`, `-t, --tui, --synth`, `Dec 16, 2026`).
+is_comma_before_single_space :: proc(lines: []Line, first_ns: []int, x: int) -> bool {
+	if x <= 0 {
+		return false
+	}
+	rows_with_left := 0
+	comma_cnt := 0
+	for r := 0; r < len(lines); r += 1 {
+		if first_ns[r] >= 0 && first_ns[r] < x {
+			rows_with_left += 1
+			g := lines[r].runes
+			if x - 1 < len(g) && g[x - 1] == ',' {
+				comma_cnt += 1
+			}
+		}
+	}
+	return rows_with_left > 0 && comma_cnt * 2 >= rows_with_left
+}
+
+// Rejects a coincidental single-space alignment inside an already multi-word free-text/prose column
+// (such as long CLI flag descriptions where 2+ lines happen to align a space near the end of the sentence).
+is_prose_tail_single_space :: proc(
+	lines: []Line,
+	prev_spans: []Gutter_Span,
+	x: int,
+	active_rows: int,
+	nrows: int,
+) -> bool {
+	prev_cut := len(prev_spans) > 0 ? prev_spans[len(prev_spans) - 1].end : 0
+	non_empty := 0
+	multi_word := 0
+	typed_right := 0
+	right_non_empty := 0
+
+	for r := 0; r < nrows; r += 1 {
+		g := lines[r].runes
+		s_i := clamp_idx(prev_cut, len(g))
+		e_i := clamp_idx(x, len(g))
+		if e_i > s_i {
+			cell := runes_to_trimmed_string(g[s_i:e_i])
+			if len(cell) > 0 {
+				non_empty += 1
+				if count_word_gaps(cell) >= 2 {
+					multi_word += 1
+				}
+			}
+		}
+		if x + 1 < len(g) {
+			tail := runes_to_trimmed_string(g[x + 1:])
+			if len(tail) > 0 {
+				first_tok := first_word_slice(tail)
+				right_non_empty += 1
+				v := cast_scalar(first_tok, false)
+				if is_numeric_or_bool(v) || looks_like_data_token(first_tok) {
+					typed_right += 1
+				}
+			}
+		}
+	}
+
+	if non_empty == 0 || multi_word * 2 < non_empty {
+		return false
+	}
+	// Allow splitting after a multi-word left column ONLY when all rows span `x` and the right column is typed/data (`San Francisco Bay 200`).
+	if active_rows == nrows && right_non_empty > 0 && typed_right * 2 >= right_non_empty {
+		return false
+	}
+	return true
 }
 
 ensure_shifted_header_first_cut :: proc(lines: []Line, hdr_start: int, spans: ^[dynamic]Gutter_Span) {

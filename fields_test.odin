@@ -564,5 +564,140 @@ json.odin:40:obj_get :: proc(obj: ^Json_Object, key: string) -> (^Json_Value, bo
 	}
 }
 
+@(test)
+test_cli_help_stanzas_and_subtables :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	defer free_all(context.temp_allocator)
+
+	input := `Usage:
+  regenx [flags] <pattern> <path|->      Search file, directory, or stdin for pattern
+  regenx [-t | --tui] [<path>|-]         Launch interactive synthesizer TUI
+  regenx -p <str> [-x <str>]             Synthesize regex from examples
+
+Search Flags:
+  -i, --ignore-case         Case-insensitive matching
+  -v, --invert-match        Select non-matching lines
+  -n, --line-number         Prefix output lines with line numbers
+  -c, --count               Print only a count of matching lines
+  -l, --files-with-matches  Print only the paths of files with matches
+  -o, --only-matching       Print only the matched parts of a line
+  -j, --threads <num>       Number of search worker threads (default: auto)
+      --no-recursive        Do not descend into nested directories
+      --no-color            Disable ANSI color highlighting
+
+Synthesizer Flags:
+  -t, --tui, --synth        Force interactive TUI mode
+  -p, --pos <str>           Positive example to match (repeatable)
+  -x, --neg <str>           Negative example to reject (repeatable)
+  -u, --unanchored          Synthesize unanchored substring patterns
+
+General:
+  -                         Read target text from standard input (stdin)
+  -h, --help                Show this help message and exit
+  --                        End of command flags
+`
+	out := normalize_text_to_json(input)
+	parsed := assert_valid_json(t, out)
+
+	arr, is_arr := parsed.(json.Array)
+	testing.expect(t, is_arr && len(arr) == 4, "expected 4 top-level help sections")
+	if !is_arr || len(arr) != 4 {
+		return
+	}
+
+	// 1. Usage section
+	usage := arr[0].(json.Object)
+	testing.expect_value(t, usage["name"].(json.String), "Usage")
+	usage_rows := usage["rows"].(json.Array)
+	testing.expect_value(t, len(usage_rows), 3)
+	if len(usage_rows) == 3 {
+		u0 := usage_rows[0].(json.Object)
+		testing.expect_value(t, u0["c0"].(json.String), "regenx")
+		testing.expect_value(t, u0["c1"].(json.String), "[flags] <pattern> <path|->")
+		testing.expect_value(t, u0["c2"].(json.String), "Search file, directory, or stdin for pattern")
+	}
+
+	// 2. Search Flags section (including deeper-indented long-only `--no-recursive` and `--no-color`)
+	sflags := arr[1].(json.Object)
+	testing.expect_value(t, sflags["name"].(json.String), "Search Flags")
+	sf_rows := sflags["rows"].(json.Array)
+	testing.expect_value(t, len(sf_rows), 9)
+	if len(sf_rows) == 9 {
+		sf0 := sf_rows[0].(json.Object)
+		testing.expect_value(t, sf0["c0"].(json.String), "-i, --ignore-case")
+		testing.expect_value(t, sf0["c1"].(json.String), "Case-insensitive matching")
+
+		sf4 := sf_rows[4].(json.Object)
+		testing.expect_value(t, sf4["c0"].(json.String), "-l, --files-with-matches")
+		testing.expect_value(t, sf4["c1"].(json.String), "Print only the paths of files with matches")
+
+		sf6 := sf_rows[6].(json.Object)
+		testing.expect_value(t, sf6["c0"].(json.String), "-j, --threads <num>")
+		testing.expect_value(t, sf6["c1"].(json.String), "Number of search worker threads (default: auto)")
+
+		sf7 := sf_rows[7].(json.Object)
+		testing.expect_value(t, sf7["c0"].(json.String), "--no-recursive")
+		testing.expect_value(t, sf7["c1"].(json.String), "Do not descend into nested directories")
+
+		sf8 := sf_rows[8].(json.Object)
+		testing.expect_value(t, sf8["c0"].(json.String), "--no-color")
+		testing.expect_value(t, sf8["c1"].(json.String), "Disable ANSI color highlighting")
+	}
+
+	// 3. Synthesizer Flags section
+	syn := arr[2].(json.Object)
+	testing.expect_value(t, syn["name"].(json.String), "Synthesizer Flags")
+	syn_rows := syn["rows"].(json.Array)
+	testing.expect_value(t, len(syn_rows), 4)
+	if len(syn_rows) == 4 {
+		sy0 := syn_rows[0].(json.Object)
+		testing.expect_value(t, sy0["c0"].(json.String), "-t, --tui, --synth")
+		testing.expect_value(t, sy0["c1"].(json.String), "Force interactive TUI mode")
+	}
+
+	// 4. General section (ensuring `-` followed by column padding isn't treated as a bullet list)
+	gen := arr[3].(json.Object)
+	testing.expect_value(t, gen["name"].(json.String), "General")
+	gen_rows := gen["rows"].(json.Array)
+	testing.expect_value(t, len(gen_rows), 3)
+	if len(gen_rows) == 3 {
+		g0 := gen_rows[0].(json.Object)
+		testing.expect_value(t, g0["c0"].(json.String), "-")
+		testing.expect_value(t, g0["c1"].(json.String), "Read target text from standard input (stdin)")
+		g1 := gen_rows[1].(json.Object)
+		testing.expect_value(t, g1["c0"].(json.String), "-h, --help")
+		testing.expect_value(t, g1["c1"].(json.String), "Show this help message and exit")
+	}
+}
+
+@(test)
+test_cli_flags_slice_with_long_only_options :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	defer free_all(context.temp_allocator)
+
+	// Even when >= 50% of rows are deeper-indented long-only flags, a headerless flag slice stays a flat 2-column table.
+	input := `  -i, --ignore-case         Case-insensitive matching
+  -j, --threads <num>       Number of search worker threads (default: auto)
+      --no-recursive        Do not descend into nested directories
+      --no-color            Disable ANSI color highlighting
+      --no-mmap             Disable memory-mapped file reads
+`
+	out := normalize_text_to_json(input, []string{"flag", "desc"})
+	parsed := assert_valid_json(t, out)
+
+	arr, is_arr := parsed.(json.Array)
+	testing.expect(t, is_arr && len(arr) == 5, "expected 5 flag rows")
+	if is_arr && len(arr) == 5 {
+		r1 := arr[1].(json.Object)
+		testing.expect_value(t, r1["flag"].(json.String), "-j, --threads <num>")
+		testing.expect_value(t, r1["desc"].(json.String), "Number of search worker threads (default: auto)")
+
+		r4 := arr[4].(json.Object)
+		testing.expect_value(t, r4["flag"].(json.String), "--no-mmap")
+		testing.expect_value(t, r4["desc"].(json.String), "Disable memory-mapped file reads")
+	}
+}
+
+
 
 

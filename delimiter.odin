@@ -841,6 +841,9 @@ looks_like_data_token :: proc(s: string) -> bool {
 	if len(s) == 10 && (s[0] == '-' || s[0] == 'd' || s[0] == 'l') && (s[1] == 'r' || s[1] == '-') && (s[2] == 'w' || s[2] == '-') {
 		return true
 	}
+	if strings.contains_any(s, " \t") {
+		return false
+	}
 	// Digit + colon/dot/slash (timestamps `12:34`, dates `2026-12-16`, IPs `10.0.0.1`)
 	has_digit := false
 	has_sep := false
