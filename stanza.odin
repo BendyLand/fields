@@ -40,16 +40,18 @@ try_parse_stanza :: proc(inp: ^Sanitized_Input) -> (Json_Value, bool) {
 		return nil, false
 	}
 
+	flat_section_bullets := !inp.indent_varies && is_flat_section_bullet_list(inp)
+
 	// Check whether indent variation is actually hierarchical vs a right-aligned table header!
 	// A common false positive: in `free -h` or `ps`, row 0 (header) starts at indent 14 (`              total        used...`)
 	// while rows 1..N start at indent 0 (`Mem: ...`, `Swap: ...`), OR right-aligned first column (`  1 root`, `123 user`).
-	if !inp.has_blank_sep && !is_true_indent_hierarchy(inp) {
+	if !flat_section_bullets && !inp.has_blank_sep && !is_true_indent_hierarchy(inp) {
 		return nil, false
 	}
 
 	// If separated by blank lines with flat indent, check that at least one paragraph has >= 2 lines
 	// (otherwise blank-separated single lines are just spaced rows of a table/log).
-	if inp.has_blank_sep && !inp.indent_varies {
+	if !flat_section_bullets && inp.has_blank_sep && !inp.indent_varies {
 		max_para_len := 0
 		cur_para_len := 0
 		for ln in inp.all_lines {
@@ -72,12 +74,12 @@ try_parse_stanza :: proc(inp: ^Sanitized_Input) -> (Json_Value, bool) {
 
 	// Also support flat `Key: Value` single-record block when N >= 2 lines and 100% of lines are clean `Key: Value`
 	// with distinct keys (e.g. `sed`-sliced `systemctl` / `git commit` / HTTP / `lscpu` summary block).
-	if !inp.indent_varies && !inp.has_blank_sep {
+	if !flat_section_bullets && !inp.indent_varies && !inp.has_blank_sep {
 		return nil, false
 	}
 
 	// Partition into top-level blocks/stanzas
-	if inp.has_blank_sep && !inp.indent_varies {
+	if !flat_section_bullets && inp.has_blank_sep && !inp.indent_varies {
 		return parse_flat_blank_separated_stanzas(inp)
 	}
 
@@ -93,7 +95,10 @@ try_parse_stanza :: proc(inp: ^Sanitized_Input) -> (Json_Value, bool) {
 			continue
 		}
 		node := make_stanza_node(ln)
-		for len(stack) > 0 && stack[len(stack) - 1].indent >= ln.indent {
+		if flat_section_bullets && is_bullet_line(ln.trimmed) {
+			node.indent = inp.min_indent + 1
+		}
+		for len(stack) > 0 && stack[len(stack) - 1].indent >= node.indent {
 			pop(&stack)
 		}
 		if len(stack) == 0 {
@@ -160,28 +165,49 @@ is_true_indent_hierarchy :: proc(inp: ^Sanitized_Input) -> bool {
 	}
 
 	// Case B: Right-aligned leading column (e.g. `   1 root`, `  42 daemon`, `1024 user`)
-	// Check if the first whitespace-delimited token on every (or >= 80%) line ends at the exact same column index!
+	// Check if the first whitespace-delimited token on >= 75% of lines aligns its RIGHT edge
+	// across >= 2 distinct indent levels (genuine `%Ns`/`%Nd` right-alignment, rather than
+	// fixed-indent child bullets like ` - upper` or fixed-width child modes like `   1920x1080`).
 	first_tok_end_counts := make(map[int]int)
+	end_min_indent := make(map[int]int)
+	end_max_indent := make(map[int]int)
 	numeric_first_tok := 0
 	for ln in lines {
-		end_col := first_token_end_col(ln.runes)
-		if end_col > 0 {
-			first_tok_end_counts[end_col] += 1
-		}
 		first_word := first_word_slice(ln.trimmed)
 		if is_strict_int(first_word) || is_strict_float(first_word) {
 			numeric_first_tok += 1
 		}
+		if ln.indent > inp.min_indent && is_bullet_line(ln.trimmed) {
+			continue
+		}
+		end_col := first_token_end_col(ln.runes)
+		if end_col > 0 {
+			prev_cnt := first_tok_end_counts[end_col]
+			first_tok_end_counts[end_col] = prev_cnt + 1
+			if prev_cnt == 0 {
+				end_min_indent[end_col] = ln.indent
+				end_max_indent[end_col] = ln.indent
+			} else {
+				if ln.indent < end_min_indent[end_col] {
+					end_min_indent[end_col] = ln.indent
+				}
+				if ln.indent > end_max_indent[end_col] {
+					end_max_indent[end_col] = ln.indent
+				}
+			}
+		}
 	}
 
 	max_same_end := 0
-	for _, cnt in first_tok_end_counts {
+	best_end_col := -1
+	for end_col, cnt in first_tok_end_counts {
 		if cnt > max_same_end {
 			max_same_end = cnt
+			best_end_col = end_col
 		}
 	}
-	// If >= 75% of lines align the RIGHT edge of their first token (classic `%4d` printf column), it's a 2D table, not a tree!
-	if len(lines) >= 3 && max_same_end * 4 >= len(lines) * 3 {
+	// If >= 75% of lines align the RIGHT edge of their first token across multiple indents (classic `%4d` printf column), it's a 2D table, not a tree!
+	if len(lines) >= 3 && max_same_end * 4 >= len(lines) * 3 && best_end_col > 0 && end_max_indent[best_end_col] > end_min_indent[best_end_col] {
 		return false
 	}
 	if numeric_first_tok == len(lines) {
@@ -189,7 +215,7 @@ is_true_indent_hierarchy :: proc(inp: ^Sanitized_Input) -> bool {
 	}
 
 	// In a real indent tree, at least one line is at min_indent (typically 0) and is followed immediately by a deeper line
-	// whose indent step is >= 2 spaces (or tab), and children don't just drift by 1 space randomly like right-aligned numbers.
+	// whose indent step is >= 2 spaces (or 1 space for bullet lists / `Section:` headers), and children don't just drift by 1 space randomly like right-aligned numbers.
 	// Guard against 2D tables with empty leading cells (like sandbox `df -h` where col 0 `Filesystem` is blank `""` on some rows,
 	// jumping straight to col 1 at x=16 while sharing the exact same vertical whitespace rivers across all rows!).
 	if looks_like_table_with_blank_first_col(lines) {
@@ -198,12 +224,68 @@ is_true_indent_hierarchy :: proc(inp: ^Sanitized_Input) -> bool {
 
 	parent_child_transitions := 0
 	for i := 0; i + 1 < len(lines); i += 1 {
-		if lines[i].indent == inp.min_indent && lines[i + 1].indent >= inp.min_indent + 2 {
-			parent_child_transitions += 1
+		if lines[i].indent == inp.min_indent {
+			step := lines[i + 1].indent - inp.min_indent
+			if step >= 2 || (step == 1 && is_valid_single_space_indent_step(lines[i], lines[i + 1])) {
+				parent_child_transitions += 1
+			}
 		}
 	}
 
 	return parent_child_transitions > 0
+}
+
+is_colon_section_header :: proc(trimmed: string) -> bool {
+	if is_bullet_line(trimmed) {
+		return false
+	}
+	_, v, ok := split_colon_kv(trimmed)
+	return ok && len(v) == 0
+}
+
+is_valid_single_space_indent_step :: proc(parent_ln: Line, child_ln: Line) -> bool {
+	if is_bullet_line(child_ln.trimmed) {
+		return true
+	}
+	if is_colon_section_header(parent_ln.trimmed) {
+		return true
+	}
+	if _, _, _, ok := match_numbered_colon_header(parent_ln.trimmed); ok {
+		return true
+	}
+	if first_token_end_col(parent_ln.runes) != first_token_end_col(child_ln.runes) {
+		if _, _, ok_child := split_colon_kv(child_ln.trimmed); ok_child {
+			return true
+		}
+	}
+	return false
+}
+
+// Detects flat `Section:` headers followed directly by unindented `- item` / `* item` bullet lines.
+is_flat_section_bullet_list :: proc(inp: ^Sanitized_Input) -> bool {
+	lines := inp.non_blank_lines[:]
+	if len(lines) < 2 || inp.indent_varies {
+		return false
+	}
+	if !is_colon_section_header(lines[0].trimmed) {
+		return false
+	}
+	has_section_with_bullet := false
+	prev_was_section_or_bullet := false
+	for ln in lines {
+		if is_bullet_line(ln.trimmed) {
+			if !prev_was_section_or_bullet {
+				return false
+			}
+			has_section_with_bullet = true
+			prev_was_section_or_bullet = true
+		} else if is_colon_section_header(ln.trimmed) {
+			prev_was_section_or_bullet = true
+		} else {
+			return false
+		}
+	}
+	return has_section_with_bullet
 }
 
 // Detects when indent variation (`0 -> 16 -> 0` or `0 -> 38` continuation lines) is actually a 2D table

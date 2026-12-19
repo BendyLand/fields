@@ -693,7 +693,27 @@ resolve_row_cut :: proc(g: []rune, sp: Gutter_Span, prev_cut: int, next_limit: i
 			}
 		}
 	}
+	// Never bisect a single unbroken trailing word at the end of an outlier row (e.g. `"CASING:"` -> `"CA"` + `"SING:"`).
+	if prev_cut < len(g) && is_single_unbroken_tail_token(g[prev_cut:]) {
+		return len(g), max(0, len(g) - (sp.end - 1))
+	}
 	return clamp_idx(eff_cut, len(g)), shift
+}
+
+is_single_unbroken_tail_token :: proc(rs: []rune) -> bool {
+	s := 0
+	for s < len(rs) && rs[s] == ' ' {
+		s += 1
+	}
+	if s >= len(rs) {
+		return false
+	}
+	for i := s; i < len(rs); i += 1 {
+		if rs[i] == ' ' {
+			return false
+		}
+	}
+	return true
 }
 
 clamp_idx :: proc(idx: int, n: int) -> int {

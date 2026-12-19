@@ -698,6 +698,171 @@ test_cli_flags_slice_with_long_only_options :: proc(t: ^testing.T) {
 	}
 }
 
+@(test)
+test_single_space_indented_section_bullet_lists :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	defer free_all(context.temp_allocator)
+
+	input := `Available options:
+CASING:
+ - upper
+ - lower
+ - title
+ - sponge
+ - snake
+ - camel
+ - kebab
+ENCODING:
+ - rot13
+ - base64_encode
+ - base64_decode
+ - md5
+ - html_encode
+ - html_decode
+ - html_encode_all
+ - url_encode
+ - url_decode
+ - url_entity_encode
+ - url_entities_decode
+ - sha1
+ - sha256
+ - sha512
+FORMAT:
+ - add_slashes
+ - remove_slashes
+ - format_json
+ - format_sql
+ - format_css
+ - format_xml
+ - minify_json
+ - minify_sql
+ - minify_css
+ - minify_xml
+TEXT UTILS:
+ - defang
+ - refang
+ - deburr
+ - shuffle
+ - sum
+ - count
+ - collapse
+ - dedup
+ - sort
+ - trim
+ - natural_sort
+ - reverse
+ - lorem_ipsum
+ - md_quote
+ - replace_smart_quotes
+CONVERSION:
+ - ascii_to_hex
+ - hex_to_ascii
+ - yaml_to_json
+ - json_to_yaml
+ - date_to_timestamp
+ - date_to_utc
+ - binary_to_decimal
+ - decimal_to_binary
+ - json_to_query_string
+ - query_strong_to_json
+ - decimal_to_hex
+ - hex_to_decimal
+ - json_to_csv
+ - csv_to_json
+ - hex_to_rgb
+ - fish_path_hex_conv`
+
+	out := normalize_text_to_json(input)
+	parsed := assert_valid_json(t, out)
+
+	arr, is_arr := parsed.(json.Array)
+	testing.expect(t, is_arr && len(arr) == 6, "expected 6 top-level section objects")
+	if !is_arr || len(arr) != 6 {
+		return
+	}
+
+	hdr := arr[0].(json.Object)
+	testing.expect_value(t, hdr["name"].(json.String), "Available options")
+
+	casing := arr[1].(json.Object)
+	testing.expect_value(t, casing["name"].(json.String), "CASING")
+	casing_items := casing["items"].(json.Array)
+	testing.expect_value(t, len(casing_items), 7)
+	testing.expect_value(t, casing_items[0].(json.String), "upper")
+	testing.expect_value(t, casing_items[6].(json.String), "kebab")
+
+	encoding := arr[2].(json.Object)
+	testing.expect_value(t, encoding["name"].(json.String), "ENCODING")
+	enc_items := encoding["items"].(json.Array)
+	testing.expect_value(t, len(enc_items), 14)
+	testing.expect_value(t, enc_items[0].(json.String), "rot13")
+	testing.expect_value(t, enc_items[13].(json.String), "sha512")
+
+	format_sec := arr[3].(json.Object)
+	testing.expect_value(t, format_sec["name"].(json.String), "FORMAT")
+	fmt_items := format_sec["items"].(json.Array)
+	testing.expect_value(t, len(fmt_items), 10)
+
+	text_utils := arr[4].(json.Object)
+	testing.expect_value(t, text_utils["name"].(json.String), "TEXT UTILS")
+	tu_items := text_utils["items"].(json.Array)
+	testing.expect_value(t, len(tu_items), 15)
+	testing.expect_value(t, tu_items[0].(json.String), "defang")
+	testing.expect_value(t, tu_items[14].(json.String), "replace_smart_quotes")
+
+	conv := arr[5].(json.Object)
+	testing.expect_value(t, conv["name"].(json.String), "CONVERSION")
+	conv_items := conv["items"].(json.Array)
+	testing.expect_value(t, len(conv_items), 16)
+	testing.expect_value(t, conv_items[0].(json.String), "ascii_to_hex")
+	testing.expect_value(t, conv_items[15].(json.String), "fish_path_hex_conv")
+}
+
+@(test)
+test_unindented_section_bullet_lists_and_right_aligned_table_guard :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	defer free_all(context.temp_allocator)
+
+	// 1. Flat unindented bullets beneath `Section:` headers still group into section stanzas.
+	flat_bullets := `CASING:
+- upper
+- lower
+ENCODING:
+- rot13
+- md5
+`
+	out1 := normalize_text_to_json(flat_bullets)
+	parsed1 := assert_valid_json(t, out1)
+	arr1, is_arr1 := parsed1.(json.Array)
+	testing.expect(t, is_arr1 && len(arr1) == 2, "expected 2 section objects")
+	if is_arr1 && len(arr1) == 2 {
+		s0 := arr1[0].(json.Object)
+		testing.expect_value(t, s0["name"].(json.String), "CASING")
+		testing.expect_value(t, len(s0["items"].(json.Array)), 2)
+	}
+
+	// 2. Right-aligned leading column across multiple indents stays a 2D table rather than an indent tree.
+	right_aligned := `  PID  USER    CMD
+    1  root    init
+   42  daemon  dbus
+ 1024  alice   bash
+12345  bob     zsh
+`
+	out2 := normalize_text_to_json(right_aligned)
+	parsed2 := assert_valid_json(t, out2)
+	arr2, is_arr2 := parsed2.(json.Array)
+	testing.expect(t, is_arr2 && len(arr2) == 4, "expected 4 table rows")
+	if is_arr2 && len(arr2) == 4 {
+		r0 := arr2[0].(json.Object)
+		testing.expect_value(t, i64(r0["PID"].(json.Integer)), i64(1))
+		testing.expect_value(t, r0["USER"].(json.String), "root")
+		r3 := arr2[3].(json.Object)
+		testing.expect_value(t, i64(r3["PID"].(json.Integer)), i64(12345))
+		testing.expect_value(t, r3["CMD"].(json.String), "zsh")
+	}
+}
+
+
 
 
 
